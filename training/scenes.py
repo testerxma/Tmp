@@ -14,6 +14,19 @@ def _noise(rng, h, w, cell):
     return cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC)
 
 
+def _pattern(rng, size):
+    """Repeating dots, checks, stripes or weave, 0..1. Woven and printed cloth looks a lot like small print."""
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    a, tilt = rng.uniform(0, math.pi), rng.uniform(0, .002)
+    depth = 1 + tilt * yy                               # cells shrink with distance
+    u = (xx * math.cos(a) + yy * math.sin(a)) * depth
+    v = (yy * math.cos(a) - xx * math.sin(a)) * depth
+    period = math.exp(rng.uniform(math.log(5), math.log(45)))
+    su, sv = np.sin(u * 2 * math.pi / period), np.sin(v * 2 * math.pi / period / rng.uniform(.6, 1.6))
+    wave = [su + sv, su * sv * 2, su, np.maximum(su, sv), np.where(su * sv > 0, su, sv)][int(rng.integers(5))]
+    return 1 / (1 + np.exp(np.clip(-(wave - rng.uniform(-.8, 1.2)) * rng.uniform(1, 8), -30, 30)))
+
+
 def background(rng, size):
     base = np.array([rng.uniform(10, 200) for _ in range(3)], np.float32)
     kind = rng.random()
@@ -26,7 +39,14 @@ def background(rng, size):
     if kind > .8:       # wood-like streaks
         streak = cv2.resize(rng.standard_normal((size, 4)).astype(np.float32), (size, size))
         img += streak[..., None] * rng.uniform(5, 30)
+    if rng.random() < .35:
+        img += _pattern(rng, size)[..., None] * rng.uniform(-110, 110, 3).astype(np.float32)
     img = np.clip(img, 0, 255).astype(np.uint8)
+    if rng.random() < .08:                              # rows of single characters, like a keyboard
+        step, c = int(rng.integers(18, 50)), tuple(float(v) for v in rng.uniform(0, 255, 3))
+        for y in range(step, size, step):
+            for x in range(0, size, step):
+                cv2.putText(img, str(rng.choice(list("0123456789AJQKDVR"))), (x, y), 0, step / 50, c, 1, cv2.LINE_AA)
     for _ in range(rng.integers(0, 7)):   # table markings and clutter
         c = tuple(float(v) for v in rng.uniform(0, 255, 3))
         p = [tuple(int(v) for v in rng.integers(-40, size + 40, 2)) for _ in range(2)]
