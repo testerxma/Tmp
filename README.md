@@ -1,0 +1,121 @@
+# cardeye
+
+The camera part of the project. It watches a card table through a camera, a live
+stream or a recording, and reports every change as one line of JSON. The rest of
+the project reads those lines, or uses this crate directly.
+
+One physical card gives exactly one `card_added`, even if a hand covers it, it is
+pushed around, or an identical card from another deck lies next to it. Whoever
+consumes the events can count without checking.
+
+## Setup
+
+- [Rust](https://rustup.rs) 1.92 or newer
+- [ffmpeg](https://ffmpeg.org) in `PATH` (`ffplay` too, for `--preview`)
+
+```sh
+cargo build --release      # the program is target/release/cardeye
+```
+
+The first build downloads ONNX Runtime. The card model is inside the program, so
+nothing is downloaded when it runs.
+
+## Use
+
+```sh
+cardeye devices                                             # names of the cameras
+cardeye run --camera "USB Camera" --camera-size 1920x1080 --preview
+cardeye run --stream rtmp://localhost/live/table            # a live stream
+cardeye run --file game.mp4 --output events.jsonl --annotate checked.mp4
+cardeye image photo.jpg                                     # test one photo
+```
+
+Copy `cardeye.example.toml` to name the places on the table (dealer, players) and
+to change the speed or the thresholds, then add `--config my-table.toml`.
+
+### Camera position
+
+- Above the table, looking down. A tilt of 30 degrees is fine.
+- Cards 100 to 300 pixels tall in the analysed picture (1280 wide by default).
+  `cardeye image` prints the `size` it measured.
+- The printed corner of each card must be visible: that is what is read.
+- Even light. Glare on glossy cards hides the corner.
+
+## Events
+
+```json
+{"event":"card_added","time":2.5,"id":2,"card":"7S","rank":"7","suit":"S","zone":"dealer",
+ "x":0.5,"y":0.24,"size":0.25,"confidence":0.97,
+ "table":[{"id":1,"card":"KH","zone":"left"},{"id":2,"card":"7S","zone":"dealer"}]}
+```
+
+(One line in reality.)
+
+| event | meaning |
+|---|---|
+| `card_added` | a new card. Count these |
+| `card_moved` | the same card lies somewhere else, perhaps in another `zone` |
+| `card_removed` | out of sight for `remove_secs` |
+| `card_returned` | a removed card is visible again: it was only covered. Not a new card |
+
+`time` is in seconds from the start. `x`, `y` are fractions of the picture and
+`size` a fraction of its height. `table` is everything on the table after the change.
+Suits are `S` spades, `H` hearts, `D` diamonds, `C` clubs. Ranks are always written
+`A 2 .. 10 J Q K`, also for French decks marked `1 V D R`.
+
+From Rust:
+
+```rust
+let mut eye = cardeye::CardEye::new(config)?;
+while let Some(frame) = frames.next_frame()? {
+    for event in eye.process(&frame)? { /* ... */ }
+}
+```
+
+## How it works
+
+```
+ffmpeg ──frames──> network ──corners──> decode ──cards──> tracker ──changes──> events
+capture.rs         detector.rs          decode.rs         tracker.rs           event.rs
+```
+
+- **capture**: `ffmpeg` opens the source. A live source skips frames rather than
+  falling behind, and is reopened when it drops.
+- **detector**: a small network finds the printed corners, because in a hand of
+  overlapping cards the corner is often all there is to see. Each corner also points
+  at the centre of its card.
+- **decode**: corners that agree on a centre are one card, so two identical cards
+  side by side stay two.
+- **tracker**: decides what is a new card, a moved one, or a misread.
+
+## Status
+
+Work in progress: `models/cards.onnx` is an unfinished training checkpoint. It finds
+cards but often misreads their value, so `tests/video.rs` does not pass yet.
+
+## Training
+
+The network is trained only on rendered cards, from free artwork: the CC0 deck by
+Adrian Kennard and indices drawn with open fonts.
+
+```sh
+cd training
+npm pack @heruka_urgyen/react-playing-cards && tar xzf heruka*.tgz     # CC0 card drawings
+node render_deck.cjs package/src/images sheets                         # needs playwright
+# put .ttf files with a variety of styles in fonts/
+pip install torch opencv-python-headless numpy pillow cairosvg onnx
+python train.py --sheets sheets --fonts fonts --out run --minutes 90
+python export.py run/model.pt ../models/cards.onnx
+```
+
+If your own deck is read badly, that is the place to fix it: add its font to
+`fonts/`, or its style to `procedural_deck` in `decks.py`, and train again with
+`--resume run/model.pt`.
+
+## Tests
+
+```sh
+cargo test
+```
+
+`tests/video.rs` runs everything on a rendered video of two dealt rounds.

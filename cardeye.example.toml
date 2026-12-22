@@ -1,0 +1,28 @@
+# Settings for `cardeye run --config`. Every line is optional; these are the defaults.
+# Positions are fractions of the picture: 0,0 is the top left and 1,1 the bottom right.
+
+width = 1280            # width at which pictures are analysed; cards should come out 100 to 300 pixels tall
+fps = 10.0              # frames analysed per second
+min_confidence = 0.4    # raise it if things that are not cards are reported
+region = [0.0, 0.0, 1.0, 1.0]   # part of the picture to look at: x, y, width, height. Smaller is faster
+
+[tracker]
+confirm_hits = 3        # frames a card must be read in before it is reported
+confirm_secs = 0.3      # and for how long
+remove_secs = 2.0       # out of sight this long: removed
+clear_secs = 4.0        # no card at all for this long: new round, nothing is remembered
+return_secs = 60.0      # a covered card that shows up again within this time keeps its number
+max_move = 2.0          # farthest a card can be pushed, in card heights, and stay the same card
+
+# Named places on the table. Each event says in which one the card lies.
+[[zone]]
+name = "dealer"
+points = [[0.3, 0.0], [0.8, 0.0], [0.8, 0.45], [0.3, 0.45]]
+
+[[zone]]
+name = "player 1"
+points = [[0.0, 0.46], [0.5, 0.46], [0.5, 1.0], [0.0, 1.0]]
+
+[[zone]]
+name = "player 2"
+points = [[0.5, 0.46], [1.0, 0.46], [1.0, 1.0], [0.5, 1.0]]
