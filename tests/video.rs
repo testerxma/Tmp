@@ -54,5 +54,9 @@ fn every_dealt_card_is_reported_exactly_once_in_order_and_in_place() {
         ("9D", "left"),
     ];
     assert_eq!(added, expected.map(|(c, z)| (c.to_string(), z.to_string())), "\n{}", log.join("\n"));
-    assert!(events.last().unwrap().table.is_empty(), "the table is empty at the end\n{}", log.join("\n"));
+    // The first round is taken away at 13 s, the second is dealt from 18.5 s.
+    let between = events.iter().rfind(|e| e.time < 18.0).unwrap();
+    assert!(between.table.is_empty(), "the table is empty between the rounds\n{}", log.join("\n"));
+    let wrong = [Change::CardCorrected, Change::CardMoved];
+    assert!(!events.iter().any(|e| wrong.contains(&e.event)), "no card was misread or moved\n{}", log.join("\n"));
 }
