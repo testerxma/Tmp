@@ -50,7 +50,7 @@ impl Default for TrackerConfig {
             remove_secs: 2.0,
             return_secs: 60.0,
             clear_secs: 4.0,
-            sure: 0.8,
+            sure: 0.9,
             unclear_secs: 1.5,
             max_move: 2.0,
         }
@@ -393,7 +393,7 @@ mod tests {
 
     fn at(card: &str, x: f32, y: f32) -> Sighting {
         let corners = vec![(x - 30.0, y - 40.0), (x + 30.0, y + 40.0)];
-        Sighting { card: card.parse().unwrap(), x, y, size: SIZE, confidence: 0.9, corners }
+        Sighting { card: card.parse().unwrap(), x, y, size: SIZE, confidence: 0.98, corners }
     }
 
     /// Only the corner at `corner` is readable, and the centre is a rough estimate.

@@ -10,7 +10,7 @@ width=$1
 shift
 ./target/release/cardeye image --width "$width" "$@" | python3 -c '
 import json, os, sys
-SURE = 0.8
+SURE = 0.9
 n = exact = found = wrong = twice = missed = 0
 for line in sys.stdin:
     photo = json.loads(line)
