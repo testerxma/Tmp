@@ -8,6 +8,9 @@ One physical card gives exactly one `card_added`, even if a hand covers it, it i
 pushed around, or an identical card from another deck lies next to it. Whoever
 consumes the events can count without checking.
 
+It does not guess. A card is reported only after a steady, sure reading over several
+frames; otherwise it is reported as unclear, so that no error passes unnoticed.
+
 ## Setup
 
 - [Rust](https://rustup.rs) 1.92 or newer
@@ -57,6 +60,8 @@ to change the speed or the thresholds, then add `--config my-table.toml`.
 | `card_moved` | the same card lies somewhere else, perhaps in another `zone` |
 | `card_removed` | out of sight for `remove_secs` |
 | `card_returned` | a removed card is visible again: it was only covered. Not a new card |
+| `card_corrected` | the value reported before was wrong. Same `id`; `was` holds the old value |
+| `card_unclear` | a card lies there but cannot be read for certain. `card` is only the best guess: do not count it, ask a person. If it becomes clear, `card_added` follows with the same `id` |
 
 `time` is in seconds from the start. `x`, `y` are fractions of the picture and
 `size` a fraction of its height. `table` is everything on the table after the change.
@@ -86,7 +91,8 @@ capture.rs         detector.rs          decode.rs         tracker.rs           e
   at the centre of its card.
 - **decode**: corners that agree on a centre are one card, so two identical cards
   side by side stay two.
-- **tracker**: decides what is a new card, a moved one, or a misread.
+- **tracker**: weighs the readings of many frames, and decides what is a new card, a
+  moved one, a misread, or unclear.
 
 ## Status
 

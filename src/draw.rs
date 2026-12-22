@@ -80,7 +80,7 @@ mod tests {
     use super::*;
 
     fn card(x: f32, y: f32) -> Tracked {
-        Tracked { id: 7, card: "10H".parse().unwrap(), x, y, size: 100.0, confidence: 1.0 }
+        Tracked { id: 7, card: "10H".parse().unwrap(), x, y, size: 100.0, confidence: 1.0, was: None }
     }
 
     #[test]

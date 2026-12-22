@@ -15,7 +15,7 @@ pub struct Config {
     pub width: u32,
     /// Frames analysed per second.
     pub fps: f32,
-    /// How sure a reading must be, from 0 to 1.
+    /// How clearly a card corner must be there, from 0 to 1. How sure its value must be is `tracker.sure`.
     pub min_confidence: f32,
     /// Part of the picture to look at, as x, y, width, height.
     pub region: [f32; 4],

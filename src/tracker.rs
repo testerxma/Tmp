@@ -32,13 +32,26 @@ pub struct TrackerConfig {
     pub return_secs: f64,
     /// Once no card has been visible for this long the table counts as cleared.
     pub clear_secs: f64,
+    /// How sure the reading must be on average, from 0 to 1. Below it a card is only reported as unclear.
+    pub sure: f32,
+    /// A card that cannot be read for this long is reported as unclear.
+    pub unclear_secs: f64,
     /// Farthest a card may be moved and still be recognised as the same one.
     pub max_move: f32,
 }
 
 impl Default for TrackerConfig {
     fn default() -> Self {
-        Self { confirm_hits: 3, confirm_secs: 0.3, remove_secs: 2.0, return_secs: 60.0, clear_secs: 4.0, max_move: 2.0 }
+        Self {
+            confirm_hits: 3,
+            confirm_secs: 0.3,
+            remove_secs: 2.0,
+            return_secs: 60.0,
+            clear_secs: 4.0,
+            sure: 0.8,
+            unclear_secs: 1.5,
+            max_move: 2.0,
+        }
     }
 }
 
@@ -53,6 +66,10 @@ pub enum Change {
     CardRemoved,
     /// A removed card is visible again: it had only been covered. Not a new card.
     CardReturned,
+    /// The value reported before was wrong. Same card, same id, new value.
+    CardCorrected,
+    /// Something is lying there but its value cannot be told. `card` is only the best guess.
+    CardUnclear,
 }
 
 /// A card on the table.
@@ -64,28 +81,41 @@ pub struct Tracked {
     pub y: f32,
     pub size: f32,
     pub confidence: f32,
+    /// The value reported before, if it had to be corrected.
+    pub was: Option<Card>,
 }
 
-/// Fraction of frames a card must be read in while it is being confirmed.
+/// Fraction of frames a card must be read in before it is believed, or reported as unclear.
 const MIN_HIT_RATE: f32 = 0.6;
-/// A card nobody has confirmed yet is forgotten after this long out of sight.
+const MIN_UNCLEAR_RATE: f32 = 0.3;
+/// A reading nobody has reported yet is forgotten after this long out of sight.
 const FORGET_SECS: f64 = 0.5;
 /// Centres closer than this (in card sizes) count as the same spot.
 const SAME_SPOT: f32 = 0.12;
 /// A card replacing another at the same spot must last this many times longer to be believed.
 const REPLACE_FACTOR: f64 = 2.5;
+/// Of two readings that take turns at one spot, the believed one must be this much stronger.
+const DOMINANCE: f32 = 4.0;
+/// Weight of the newest frame in the running averages.
+const NEWEST: f32 = 0.1;
 /// Movement that is worth reporting, and movement that counts as lying still.
 const MOVED: f32 = 0.25;
 const STILL: f32 = 0.05;
 
+/// One reading followed over time. A misread makes a second track at the same spot.
 struct Track {
+    /// `id` is 0 until something about it has been reported.
     state: Tracked,
     confirmed: bool,
     first_seen: f64,
     last_seen: f64,
     hits: u32,
     frames: u32,
-    /// Frames in which a confirmed card at the same spot was readable too.
+    /// Average confidence of the readings.
+    certainty: f32,
+    /// The same, but frames without a reading count as zero.
+    strength: f32,
+    /// Frames in which another reading at the same spot was visible as well: two real cards.
     seen_beside: u32,
     /// Position last told to the consumer.
     reported: (f32, f32),
@@ -115,6 +145,7 @@ impl Tracker {
     pub fn update(&mut self, time: f64, seen: &[Sighting]) -> Vec<(Change, Tracked)> {
         let mut events = vec![];
         self.match_sightings(time, seen, &mut events);
+        self.weigh(time);
         self.confirm(time, &mut events);
         self.expire(time, &mut events);
         events
@@ -147,84 +178,170 @@ impl Tracker {
             }
             (taken[j], matched[i]) = (true, true);
             let (t, s) = (&mut self.tracks[i], &seen[j]);
-            t.state = Tracked { id: t.state.id, card: s.card, x: s.x, y: s.y, size: s.size, confidence: s.confidence };
+            t.state = Tracked {
+                id: t.state.id,
+                card: s.card,
+                x: s.x,
+                y: s.y,
+                size: s.size,
+                confidence: s.confidence,
+                was: t.state.was,
+            };
             t.last_seen = time;
             t.hits += 1;
+            t.certainty += (s.confidence - t.certainty) * NEWEST.max(1.0 / t.hits as f32);
             if t.confirmed && moved < STILL && t.distance(t.reported.0, t.reported.1) > MOVED {
                 t.reported = (s.x, s.y);
                 events.push((Change::CardMoved, t.state));
             }
         }
-        for t in &mut self.tracks {
-            t.frames += 1;
-        }
         for (s, _) in seen.iter().zip(&taken).filter(|(_, taken)| !**taken) {
             self.tracks.push(Track {
-                state: Tracked { id: 0, card: s.card, x: s.x, y: s.y, size: s.size, confidence: s.confidence },
+                state: Tracked {
+                    id: 0,
+                    card: s.card,
+                    x: s.x,
+                    y: s.y,
+                    size: s.size,
+                    confidence: s.confidence,
+                    was: None,
+                },
                 confirmed: false,
                 first_seen: time,
                 last_seen: time,
                 hits: 1,
-                frames: 1,
+                frames: 0,
+                certainty: s.confidence,
+                strength: 0.0,
                 seen_beside: 0,
                 reported: (s.x, s.y),
             });
         }
     }
 
-    /// Reports new cards once they have been read steadily.
+    /// Updates the averages, now that all readings of this frame are in.
+    fn weigh(&mut self, time: f64) {
+        for i in 0..self.tracks.len() {
+            let beside = self.same_spot(i).any(|o| o.last_seen == time);
+            let t = &mut self.tracks[i];
+            let seen = t.last_seen == time;
+            t.frames += 1;
+            t.strength += (if seen { t.certainty } else { 0.0 } - t.strength) * NEWEST;
+            t.seen_beside += u32::from(seen && beside);
+        }
+    }
+
+    /// Other readings at the spot of track `i`.
+    fn same_spot(&self, i: usize) -> impl Iterator<Item = &Track> {
+        let t = &self.tracks[i];
+        let others = self.tracks.iter().enumerate().filter(move |(j, _)| *j != i).map(|(_, o)| o);
+        others.filter(move |o| o.distance(t.state.x, t.state.y) < SAME_SPOT)
+    }
+
+    /// Reports new cards once they have been read steadily and beyond doubt.
     fn confirm(&mut self, time: f64, events: &mut Vec<(Change, Tracked)>) {
         for i in 0..self.tracks.len() {
             let t = &self.tracks[i];
             if t.confirmed || t.last_seen < time {
                 continue;
             }
-            let below = self.tracks.iter().filter(|o| o.confirmed && o.distance(t.state.x, t.state.y) < SAME_SPOT);
-            let below_seen = below.map(|o| o.last_seen).fold(f64::NEG_INFINITY, f64::max);
-            let beside = t.seen_beside + u32::from(below_seen == time);
+            // Readings never visible together are one card read in several ways, or one card over another.
+            let rivals: Vec<&Track> = if t.seen_beside >= 2 { vec![] } else { self.same_spot(i).collect() };
+            let below = rivals.iter().find(|o| o.confirmed);
+            let covers = below.is_some_and(|b| b.last_seen < t.first_seen);
+            let age = time - t.first_seen + 1e-6;
 
             let steady = t.hits >= self.config.confirm_hits && t.hits as f32 >= MIN_HIT_RATE * t.frames as f32;
-            let needed = if below_seen == f64::NEG_INFINITY || beside >= 2 {
-                self.config.confirm_secs
-            } else if below_seen < t.first_seen {
-                self.config.confirm_secs * REPLACE_FACTOR
-            } else {
-                // Takes turns with the card at this spot: the same card, read two ways.
-                f64::INFINITY
-            };
-            let believed = steady && time - t.first_seen >= needed - 1e-6;
-
-            let t = &mut self.tracks[i];
-            t.seen_beside = beside;
-            if !believed {
+            let dominant =
+                rivals.iter().filter(|o| !(covers && o.confirmed)).all(|o| t.strength >= DOMINANCE * o.strength);
+            let needed = self.config.confirm_secs * if below.is_some() { REPLACE_FACTOR } else { 1.0 };
+            if steady && dominant && t.certainty >= self.config.sure && age >= needed {
+                // Seen less often than the new value, the old one was the misread.
+                let corrected = below.filter(|b| b.hits <= t.hits).map(|b| b.state);
+                self.believe(i, corrected, events);
                 continue;
             }
-            t.confirmed = true;
-            t.reported = (t.state.x, t.state.y);
-            let known = self.covered.iter().position(|(_, c)| c.card == t.state.card && t.distance(c.x, c.y) < MOVED);
-            let change = if let Some(k) = known {
-                t.state.id = self.covered.swap_remove(k).1.id;
-                Change::CardReturned
-            } else {
-                t.state.id = self.next_id;
-                self.next_id += 1;
-                Change::CardAdded
-            };
-            events.push((change, t.state));
+
+            let readings = t.hits + rivals.iter().map(|o| o.hits).sum::<u32>();
+            let reported = t.state.id != 0 || rivals.iter().any(|o| o.state.id != 0);
+            if !reported && age >= self.config.unclear_secs && readings as f32 >= MIN_UNCLEAR_RATE * t.frames as f32 {
+                let id = self.new_id();
+                let t = &mut self.tracks[i];
+                t.state.id = id;
+                events.push((Change::CardUnclear, t.state));
+            }
         }
+        // Readings that lost against a believed one have been merged into it.
+        self.tracks.retain(|t| t.hits > 0);
+    }
+
+    fn believe(&mut self, i: usize, corrected: Option<Tracked>, events: &mut Vec<(Change, Tracked)>) {
+        let two_cards = self.tracks[i].seen_beside >= 2;
+        let mut id = self.tracks[i].state.id;
+        let (x, y) = (self.tracks[i].state.x, self.tracks[i].state.y);
+        for (j, o) in self.tracks.iter_mut().enumerate() {
+            let rival = j != i && !two_cards && o.distance(x, y) < SAME_SPOT;
+            if rival && (!o.confirmed || corrected.is_some()) {
+                id = id.max(o.state.id);
+                o.hits = 0; // dropped at the end of `confirm`
+                o.last_seen = f64::NEG_INFINITY;
+            }
+        }
+        let t = &self.tracks[i];
+        let known = self.covered.iter().position(|(_, c)| c.card == t.state.card && t.distance(c.x, c.y) < MOVED);
+        let change = if let Some(wrong) = corrected {
+            id = wrong.id;
+            Change::CardCorrected
+        } else if let Some(k) = known {
+            id = self.covered.swap_remove(k).1.id;
+            Change::CardReturned
+        } else {
+            Change::CardAdded
+        };
+        if id == 0 {
+            id = self.new_id();
+        }
+        let t = &mut self.tracks[i];
+        t.confirmed = true;
+        t.reported = (t.state.x, t.state.y);
+        t.state = Tracked { id, was: corrected.map(|c| c.card), ..t.state };
+        events.push((change, t.state));
+    }
+
+    fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id - 1
     }
 
     /// Drops what has been out of sight for too long.
     fn expire(&mut self, time: f64, events: &mut Vec<(Change, Tracked)>) {
+        for i in 0..self.tracks.len() {
+            // An unclear card stays reported for as long as anything can be read at its spot.
+            let t = &self.tracks[i];
+            if t.confirmed || t.state.id == 0 || t.last_seen == time {
+                continue;
+            }
+            let (x, y, id) = (t.state.x, t.state.y, t.state.id);
+            let heir = self
+                .tracks
+                .iter_mut()
+                .find(|o| !o.confirmed && o.state.id == 0 && o.last_seen == time && o.distance(x, y) < SAME_SPOT);
+            if let Some(heir) = heir {
+                heir.state.id = id;
+                self.tracks[i].state.id = 0;
+            }
+        }
         let (config, covered) = (&self.config, &mut self.covered);
         self.tracks.retain(|t| {
             let unseen = time - t.last_seen;
-            if !t.confirmed {
+            if t.state.id == 0 {
                 return unseen <= FORGET_SECS;
             }
             if unseen > config.remove_secs {
                 events.push((Change::CardRemoved, t.state));
-                covered.push((t.last_seen, t.state));
+                if t.confirmed {
+                    covered.push((t.last_seen, t.state));
+                }
                 return false;
             }
             true
@@ -272,6 +389,8 @@ mod tests {
                         CardMoved => "moved",
                         CardRemoved => "removed",
                         CardReturned => "returned",
+                        CardCorrected => "corrected",
+                        CardUnclear => "unclear",
                     };
                     out.push(format!("{verb} {} #{}", t.card, t.id));
                 }
@@ -399,6 +518,66 @@ mod tests {
         let mut t = Table::new();
         t.show(1.0, &[at("6S", 200.0, 200.0)]);
         assert_eq!(t.show(1.0, &[at("9S", 201.0, 200.0)]), ["added 9S #2"]);
+    }
+
+    fn doubtful(card: &str, x: f32, y: f32) -> Sighting {
+        Sighting { confidence: 0.5, ..at(card, x, y) }
+    }
+
+    #[test]
+    fn a_doubtful_reading_is_unclear_and_never_a_card() {
+        let mut t = Table::new();
+        assert_eq!(t.show(10.0, &[doubtful("7S", 200.0, 200.0)]), ["unclear 7S #1"]);
+        assert!(t.tracker.cards().is_empty(), "an unclear card is not listed on the table");
+    }
+
+    #[test]
+    fn an_unclear_card_is_added_under_its_number_once_it_can_be_read() {
+        let mut t = Table::new();
+        t.show(2.0, &[doubtful("7S", 200.0, 200.0)]);
+        assert_eq!(t.show(8.0, &[at("7S", 200.0, 200.0)]), ["added 7S #1"]);
+        assert_eq!(t.show(1.0, &[at("7S", 200.0, 200.0), at("KD", 600.0, 200.0)]), ["added KD #2"]);
+    }
+
+    #[test]
+    fn two_readings_that_keep_taking_turns_are_unclear() {
+        let mut t = Table::new();
+        let mut events = vec![];
+        for _ in 0..40 {
+            events.extend(t.show(0.1, &[at("6S", 200.0, 200.0)]));
+            events.extend(t.show(0.1, &[at("9S", 201.0, 200.0)]));
+        }
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].starts_with("unclear") && events[0].ends_with("#1"), "{events:?}");
+        assert_eq!(t.show(8.0, &[at("6S", 200.0, 200.0)]), ["added 6S #1"], "settled at last");
+    }
+
+    #[test]
+    fn a_wrong_first_reading_is_corrected_not_counted_twice() {
+        let mut t = Table::new();
+        assert_eq!(t.show(0.5, &[at("9S", 200.0, 200.0)]), ["added 9S #1"]);
+        assert_eq!(t.show(5.0, &[at("6S", 201.0, 200.0)]), ["corrected 6S #1"]);
+        let cards = t.tracker.cards();
+        assert_eq!(cards.len(), 1);
+        assert_eq!((cards[0].card.to_string(), cards[0].was.unwrap().to_string()), ("6S".into(), "9S".into()));
+    }
+
+    #[test]
+    fn a_wrong_first_reading_that_comes_back_now_and_then_is_corrected_too() {
+        let mut t = Table::new();
+        let mut events = t.show(0.5, &[at("9S", 200.0, 200.0)]);
+        for _ in 0..8 {
+            events.extend(t.show(0.9, &[at("6S", 200.0, 200.0)]));
+            events.extend(t.show(0.1, &[at("9S", 200.0, 200.0)]));
+        }
+        assert_eq!(events, ["added 9S #1", "corrected 6S #1"]);
+    }
+
+    #[test]
+    fn an_unclear_card_taken_away_is_removed() {
+        let mut t = Table::new();
+        t.show(2.0, &[doubtful("7S", 200.0, 200.0)]);
+        assert_eq!(t.show(6.0, &[]), ["removed 7S #1"]);
     }
 
     #[test]

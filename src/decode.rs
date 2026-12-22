@@ -12,6 +12,8 @@ pub const CHANNELS: usize = 22;
 /// Input pixels per output cell.
 pub const STRIDE: f32 = 4.0;
 const VECTOR_UNIT: f32 = 64.0;
+/// A corner whose value is less certain than this is not worth a guess.
+const MIN_READABLE: f32 = 0.2;
 
 /// One visible card index, in input pixels.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +23,7 @@ pub struct Corner {
     pub y: f32,
     /// Vector from the index to the centre of the card.
     pub to_center: (f32, f32),
+    /// How sure the value is, from 0 to 1.
     pub confidence: f32,
 }
 
@@ -33,13 +36,15 @@ pub struct Detection {
     pub y: f32,
     /// Distance between the card's two indices, a little less than its height.
     pub size: f32,
+    /// How sure the value is, from 0 to 1. Lower when the corners disagree.
     pub confidence: f32,
     /// Where the visible indices are: up to two, or four on French decks.
     pub corners: Vec<(f32, f32)>,
 }
 
 /// Reads corners out of a `CHANNELS x rows x cols` output.
-pub fn corners(cells: &[f32], rows: usize, cols: usize, min_confidence: f32) -> Vec<Corner> {
+/// `min_visible` is how clearly there must be a corner at all, whatever its value.
+pub fn corners(cells: &[f32], rows: usize, cols: usize, min_visible: f32) -> Vec<Corner> {
     assert_eq!(cells.len(), CHANNELS * rows * cols, "unexpected network output size");
     let plane = rows * cols;
     let heat = &cells[..plane];
@@ -54,13 +59,13 @@ pub fn corners(cells: &[f32], rows: usize, cols: usize, min_confidence: f32) -> 
     for row in 0..rows {
         for col in 0..cols {
             let i = row * cols + col;
-            if heat[i] < min_confidence || !is_peak(heat, rows, cols, row, col) {
+            if heat[i] < min_visible || !is_peak(heat, rows, cols, row, col) {
                 continue;
             }
             let (rank, rank_p) = best(5..18, i);
             let (suit, suit_p) = best(18..22, i);
-            let confidence = heat[i] * rank_p * suit_p;
-            if confidence < min_confidence {
+            let confidence = rank_p * suit_p;
+            if confidence < MIN_READABLE {
                 continue;
             }
             let at = |c: usize| cells[c * plane + i];
@@ -110,7 +115,7 @@ pub fn merge(mut corners: Vec<Corner>) -> Vec<Detection> {
             }
         }
     }
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("distances are numbers"));
     let mut group: Vec<usize> = (0..kept.len()).collect();
     for (_, i, j) in pairs {
         let (gi, gj) = (group[i], group[j]);
@@ -128,10 +133,16 @@ pub fn merge(mut corners: Vec<Corner>) -> Vec<Detection> {
         .collect()
 }
 
-/// How far apart (in card sizes) two corners place the centre, if they can be of one card.
-fn same_card(a: &Corner, b: &Corner) -> Option<f32> {
+/// Whether two corners can be of one card, as a rank: lower is likelier.
+///
+/// Corners read as different cards can still be one card with a misread. Two cards
+/// laid crosswise share a centre too, but their corners are then a right angle apart.
+fn same_card(a: &Corner, b: &Corner) -> Option<(bool, f32)> {
     let gap = distance(center(a), center(b)) / size(a).max(size(b));
-    (a.card == b.card && gap < 0.3 && cos_between(a, b) < 0.8).then_some(gap)
+    let cos = cos_between(a, b);
+    let misread = a.card != b.card;
+    let fits = if misread { gap < 0.08 && cos.abs() > 0.2 } else { gap < 0.3 };
+    (fits && cos < 0.8).then_some((misread, gap))
 }
 
 fn to_detection(corners: &[&Corner]) -> Detection {
@@ -149,12 +160,16 @@ fn to_detection(corners: &[&Corner]) -> Detection {
             (mean(&|c| center(c).0), mean(&|c| center(c).1), mean(&size))
         }
     };
+    let votes = |card: Card| corners.iter().filter(|c| c.card == card).map(|c| c.confidence).sum::<f32>();
+    let best = corners.iter().max_by(|a, b| votes(a.card).total_cmp(&votes(b.card))).expect("a group has members");
+    let agreement = votes(best.card) / corners.iter().map(|c| c.confidence).sum::<f32>();
+    let surest = corners.iter().filter(|c| c.card == best.card).map(|c| c.confidence).fold(0.0, f32::max);
     Detection {
-        card: corners[0].card,
+        card: best.card,
         x,
         y,
         size,
-        confidence: corners.iter().map(|c| c.confidence).fold(0.0, f32::max),
+        confidence: surest * agreement,
         corners: corners.iter().map(|c| (c.x, c.y)).collect(),
     }
 }
@@ -330,6 +345,42 @@ mod tests {
         ]);
         assert_eq!(found.len(), 2);
         assert_eq!(found.iter().map(|d| d.corners.len()).sum::<usize>(), 3);
+    }
+
+    fn reading(c: &str, confidence: f32, x: f32, y: f32, dx: f32, dy: f32) -> Corner {
+        Corner { confidence, ..corner(c, x, y, dx, dy) }
+    }
+
+    #[test]
+    fn corners_of_one_card_that_disagree_give_one_card_with_a_doubt() {
+        let found =
+            merge(vec![reading("6S", 0.95, 100.0, 100.0, 40.0, 60.0), reading("9S", 0.60, 180.0, 220.0, -40.0, -60.0)]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].card, card("6S"));
+        assert!(found[0].confidence < 0.7, "{found:?}");
+    }
+
+    #[test]
+    fn corners_of_one_french_card_that_disagree_give_one_card() {
+        let found = merge(vec![
+            reading("6S", 0.9, 100.0, 100.0, 40.0, 60.0),
+            reading("6S", 0.9, 180.0, 100.0, -40.0, 60.0),
+            reading("9S", 0.6, 180.0, 220.0, -40.0, -60.0),
+            reading("6S", 0.9, 100.0, 220.0, 40.0, -60.0),
+        ]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].card, found[0].corners.len()), (card("6S"), 4));
+    }
+
+    #[test]
+    fn a_faint_corner_that_is_there_is_kept_with_low_confidence() {
+        let mut g = Grid::new(20, 30);
+        g.set(0, 5, 5, 0.6);
+        g.set(5, 5, 5, 0.5);
+        g.set(18, 5, 5, 1.0);
+        let found = g.corners();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].confidence, 0.5, "how sure the value is, not how visible the corner is");
     }
 
     #[test]
