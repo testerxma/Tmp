@@ -27,7 +27,7 @@ def targets(labels, size):
     for x, y, dx, dy, rank, suit, vis in labels:
         gx, gy = x / STRIDE - .5, y / STRIDE - .5
         d2 = (xx - gx) ** 2 + (yy - gy) ** 2
-        if vis < .3:
+        if vis < .65:       # half an index must be read as nothing, not as a guess
             continue
         inside = 0 <= round(gx) < n and 0 <= round(gy) < n
         if vis < .85 or not inside:
@@ -77,7 +77,7 @@ def loss_fn(out, heat, ignore, reg, cls):
     l_vec = F.smooth_l1_loss(o[:, 3:5], t[:, 2:], reduction="sum", beta=.1) / k
     l_rank = F.cross_entropy(o[:, 5:18], cls[:, 0][m], reduction="sum") / k
     l_suit = F.cross_entropy(o[:, 18:22], cls[:, 1][m], reduction="sum") / k
-    return (l_pos + l_neg) / n + .3 * l_off + .5 * l_vec + l_rank + l_suit
+    return (l_pos + l_neg) / n + .3 * l_off + l_vec + l_rank + l_suit
 
 
 @torch.no_grad()

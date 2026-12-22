@@ -126,7 +126,7 @@ def procedural_deck(rng, fonts, court):
     """One deck with a consistent random style. `court` = J/Q/K artwork by (rank, suit)."""
     font = rng.choice(fonts)
     four = rng.random() < .12
-    rh = int(rng.uniform(26, 62))                       # rank height
+    rh = int(rng.uniform(20, 62))                       # rank height
     rw = int(rh * rng.uniform(.45, .85))                # rank width
     sh = int(rh * rng.uniform(.55, 1.0))                # suit height
     sw = int(sh * rng.uniform(.75, 1.0))

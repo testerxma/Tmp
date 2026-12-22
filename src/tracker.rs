@@ -9,13 +9,15 @@ use serde::{Deserialize, Serialize};
 use crate::card::Card;
 
 /// A card as the tracker sees it. Positions and sizes share one unit (pixels).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Sighting {
     pub card: Card,
     pub x: f32,
     pub y: f32,
     pub size: f32,
     pub confidence: f32,
+    /// Where its printed corners were read.
+    pub corners: Vec<(f32, f32)>,
 }
 
 /// Times are in seconds, distances in card sizes.
@@ -92,38 +94,100 @@ const MIN_UNCLEAR_RATE: f32 = 0.3;
 const FORGET_SECS: f64 = 0.5;
 /// Centres closer than this (in card sizes) count as the same spot.
 const SAME_SPOT: f32 = 0.12;
+/// Corners closer than this (in card sizes) are the same printed corner.
+const SAME_CORNER: f32 = 0.06;
 /// A card replacing another at the same spot must last this many times longer to be believed.
 const REPLACE_FACTOR: f64 = 2.5;
 /// Of two readings that take turns at one spot, the believed one must be this much stronger.
 const DOMINANCE: f32 = 4.0;
 /// Weight of the newest frame in the running averages.
 const NEWEST: f32 = 0.1;
-/// Movement that is worth reporting, and movement that counts as lying still.
+/// Movement (in card sizes) that is worth reporting, and movement that counts as lying still.
 const MOVED: f32 = 0.25;
 const STILL: f32 = 0.05;
+/// A card that moves more than this between two frames is too blurred to be believed.
+const BLURRED: f32 = 0.08;
 
 /// One reading followed over time. A misread makes a second track at the same spot.
 struct Track {
-    /// `id` is 0 until something about it has been reported.
+    /// `id` is 0 until something about it has been reported. `confidence` is the average of the readings.
     state: Tracked,
     confirmed: bool,
     first_seen: f64,
     last_seen: f64,
     hits: u32,
     frames: u32,
-    /// Average confidence of the readings.
-    certainty: f32,
-    /// The same, but frames without a reading count as zero.
+    /// Like the average confidence, but frames without a reading count as zero.
     strength: f32,
     /// Frames in which another reading at the same spot was visible as well: two real cards.
     seen_beside: u32,
     /// Position last told to the consumer.
     reported: (f32, f32),
+    /// All corners read since the card was last moved.
+    corners: Vec<(f32, f32)>,
 }
 
 impl Track {
+    fn new(time: f64, s: &Sighting) -> Self {
+        Self {
+            state: Tracked { id: 0, card: s.card, x: s.x, y: s.y, size: s.size, confidence: s.confidence, was: None },
+            confirmed: false,
+            first_seen: time,
+            last_seen: time,
+            hits: 1,
+            frames: 0,
+            strength: 0.0,
+            seen_beside: 0,
+            reported: (s.x, s.y),
+            corners: s.corners.clone(),
+        }
+    }
+
+    /// Takes in a new reading of this card, which has moved by `moved` card sizes.
+    fn read_again(&mut self, time: f64, s: &Sighting, moved: f32) {
+        if !self.partly_covered(s) {
+            self.state = Tracked { x: s.x, y: s.y, size: s.size, ..self.state };
+            self.corners = s.corners.clone();
+        }
+        self.last_seen = time;
+        self.hits += 1;
+        self.state.confidence += (s.confidence - self.state.confidence) * NEWEST.max(1.0 / self.hits as f32);
+        if !self.confirmed && moved > BLURRED {
+            // Start over: only what is read from a card at rest counts.
+            (self.first_seen, self.hits, self.frames, self.seen_beside) = (time, 1, 0, 0);
+        }
+    }
+
     fn distance(&self, x: f32, y: f32) -> f32 {
         (self.state.x - x).hypot(self.state.y - y) / self.state.size.max(1.0)
+    }
+
+    /// How far this card must have moved to give the reading `s`.
+    fn moved_to(&self, s: &Sighting) -> f32 {
+        if self.partly_covered(s) { 0.0 } else { self.distance(s.x, s.y) }
+    }
+
+    fn has_corner(&self, (x, y): (f32, f32)) -> bool {
+        self.corners.iter().any(|c| (c.0 - x).hypot(c.1 - y) < SAME_CORNER * self.state.size)
+    }
+
+    /// True if part of the known corners is all that is visible: the card lies where it was.
+    fn partly_covered(&self, s: &Sighting) -> bool {
+        s.corners.len() < self.corners.len() && s.corners.iter().all(|c| self.has_corner(*c))
+    }
+
+    fn shares_corner(&self, other: &Track) -> bool {
+        other.corners.iter().any(|c| self.has_corner(*c))
+    }
+
+    fn same_spot(&self, other: &Track) -> bool {
+        self.distance(other.state.x, other.state.y) < SAME_SPOT || self.shares_corner(other)
+    }
+
+    /// Whether `other` can be another reading of the same card. Two readings visible together
+    /// are two cards, unless they come from the same printed corner.
+    fn is_rival(&self, other: &Track) -> bool {
+        self.shares_corner(other) || (self.seen_beside < 2 && self.same_spot(other))
     }
 }
 
@@ -163,9 +227,9 @@ impl Tracker {
         let mut pairs = vec![];
         for (i, t) in self.tracks.iter().enumerate() {
             for (j, s) in seen.iter().enumerate() {
-                let d = t.distance(s.x, s.y);
-                if t.state.card == s.card && d <= self.config.max_move {
-                    pairs.push((d, i, j));
+                let moved = t.moved_to(s);
+                if t.state.card == s.card && moved <= self.config.max_move {
+                    pairs.push((moved, i, j));
                 }
             }
         }
@@ -177,65 +241,31 @@ impl Tracker {
                 continue;
             }
             (taken[j], matched[i]) = (true, true);
-            let (t, s) = (&mut self.tracks[i], &seen[j]);
-            t.state = Tracked {
-                id: t.state.id,
-                card: s.card,
-                x: s.x,
-                y: s.y,
-                size: s.size,
-                confidence: s.confidence,
-                was: t.state.was,
-            };
-            t.last_seen = time;
-            t.hits += 1;
-            t.certainty += (s.confidence - t.certainty) * NEWEST.max(1.0 / t.hits as f32);
+            let t = &mut self.tracks[i];
+            t.read_again(time, &seen[j], moved);
             if t.confirmed && moved < STILL && t.distance(t.reported.0, t.reported.1) > MOVED {
-                t.reported = (s.x, s.y);
+                t.reported = (t.state.x, t.state.y);
                 events.push((Change::CardMoved, t.state));
             }
         }
-        for (s, _) in seen.iter().zip(&taken).filter(|(_, taken)| !**taken) {
-            self.tracks.push(Track {
-                state: Tracked {
-                    id: 0,
-                    card: s.card,
-                    x: s.x,
-                    y: s.y,
-                    size: s.size,
-                    confidence: s.confidence,
-                    was: None,
-                },
-                confirmed: false,
-                first_seen: time,
-                last_seen: time,
-                hits: 1,
-                frames: 0,
-                certainty: s.confidence,
-                strength: 0.0,
-                seen_beside: 0,
-                reported: (s.x, s.y),
-            });
-        }
+        let new = seen.iter().zip(taken).filter(|(_, taken)| !taken);
+        self.tracks.extend(new.map(|(s, _)| Track::new(time, s)));
     }
 
     /// Updates the averages, now that all readings of this frame are in.
     fn weigh(&mut self, time: f64) {
         for i in 0..self.tracks.len() {
-            let beside = self.same_spot(i).any(|o| o.last_seen == time);
+            let beside = self.others(i).any(|o| o.last_seen == time && o.same_spot(&self.tracks[i]));
             let t = &mut self.tracks[i];
             let seen = t.last_seen == time;
             t.frames += 1;
-            t.strength += (if seen { t.certainty } else { 0.0 } - t.strength) * NEWEST;
+            t.strength += (if seen { t.state.confidence } else { 0.0 } - t.strength) * NEWEST;
             t.seen_beside += u32::from(seen && beside);
         }
     }
 
-    /// Other readings at the spot of track `i`.
-    fn same_spot(&self, i: usize) -> impl Iterator<Item = &Track> {
-        let t = &self.tracks[i];
-        let others = self.tracks.iter().enumerate().filter(move |(j, _)| *j != i).map(|(_, o)| o);
-        others.filter(move |o| o.distance(t.state.x, t.state.y) < SAME_SPOT)
+    fn others(&self, i: usize) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().enumerate().filter(move |(j, _)| *j != i).map(|(_, o)| o)
     }
 
     /// Reports new cards once they have been read steadily and beyond doubt.
@@ -245,8 +275,7 @@ impl Tracker {
             if t.confirmed || t.last_seen < time {
                 continue;
             }
-            // Readings never visible together are one card read in several ways, or one card over another.
-            let rivals: Vec<&Track> = if t.seen_beside >= 2 { vec![] } else { self.same_spot(i).collect() };
+            let rivals: Vec<&Track> = self.others(i).filter(|o| t.is_rival(o)).collect();
             let below = rivals.iter().find(|o| o.confirmed);
             let covers = below.is_some_and(|b| b.last_seen < t.first_seen);
             let age = time - t.first_seen + 1e-6;
@@ -255,7 +284,7 @@ impl Tracker {
             let dominant =
                 rivals.iter().filter(|o| !(covers && o.confirmed)).all(|o| t.strength >= DOMINANCE * o.strength);
             let needed = self.config.confirm_secs * if below.is_some() { REPLACE_FACTOR } else { 1.0 };
-            if steady && dominant && t.certainty >= self.config.sure && age >= needed {
+            if steady && dominant && t.state.confidence >= self.config.sure && age >= needed {
                 // Seen less often than the new value, the old one was the misread.
                 let corrected = below.filter(|b| b.hits <= t.hits).map(|b| b.state);
                 self.believe(i, corrected, events);
@@ -263,7 +292,9 @@ impl Tracker {
             }
 
             let readings = t.hits + rivals.iter().map(|o| o.hits).sum::<u32>();
-            let reported = t.state.id != 0 || rivals.iter().any(|o| o.state.id != 0);
+            // A corner that contradicts a card still readable elsewhere deserves a warning of its own.
+            let explains = |o: &&Track| o.state.id != 0 && !(o.confirmed && t.seen_beside >= 2);
+            let reported = t.state.id != 0 || rivals.iter().any(explains);
             if !reported && age >= self.config.unclear_secs && readings as f32 >= MIN_UNCLEAR_RATE * t.frames as f32 {
                 let id = self.new_id();
                 let t = &mut self.tracks[i];
@@ -271,16 +302,16 @@ impl Tracker {
                 events.push((Change::CardUnclear, t.state));
             }
         }
-        // Readings that lost against a believed one have been merged into it.
+        // Readings that lost against a believed one.
         self.tracks.retain(|t| t.hits > 0);
     }
 
+    /// Reports track `i` as a card, and drops the other readings of it.
     fn believe(&mut self, i: usize, corrected: Option<Tracked>, events: &mut Vec<(Change, Tracked)>) {
-        let two_cards = self.tracks[i].seen_beside >= 2;
         let mut id = self.tracks[i].state.id;
-        let (x, y) = (self.tracks[i].state.x, self.tracks[i].state.y);
-        for (j, o) in self.tracks.iter_mut().enumerate() {
-            let rival = j != i && !two_cards && o.distance(x, y) < SAME_SPOT;
+        for j in 0..self.tracks.len() {
+            let rival = j != i && self.tracks[i].is_rival(&self.tracks[j]);
+            let o = &mut self.tracks[j];
             if rival && (!o.confirmed || corrected.is_some()) {
                 id = id.max(o.state.id);
                 o.hits = 0; // dropped at the end of `confirm`
@@ -321,13 +352,9 @@ impl Tracker {
             if t.confirmed || t.state.id == 0 || t.last_seen == time {
                 continue;
             }
-            let (x, y, id) = (t.state.x, t.state.y, t.state.id);
-            let heir = self
-                .tracks
-                .iter_mut()
-                .find(|o| !o.confirmed && o.state.id == 0 && o.last_seen == time && o.distance(x, y) < SAME_SPOT);
-            if let Some(heir) = heir {
-                heir.state.id = id;
+            let takes_over = |o: &Track| !o.confirmed && o.state.id == 0 && o.last_seen == time && t.same_spot(o);
+            if let Some(heir) = self.tracks.iter().position(takes_over) {
+                self.tracks[heir].state.id = self.tracks[i].state.id;
                 self.tracks[i].state.id = 0;
             }
         }
@@ -365,7 +392,13 @@ mod tests {
     const SIZE: f32 = 100.0;
 
     fn at(card: &str, x: f32, y: f32) -> Sighting {
-        Sighting { card: card.parse().unwrap(), x, y, size: SIZE, confidence: 0.9 }
+        let corners = vec![(x - 30.0, y - 40.0), (x + 30.0, y + 40.0)];
+        Sighting { card: card.parse().unwrap(), x, y, size: SIZE, confidence: 0.9, corners }
+    }
+
+    /// Only the corner at `corner` is readable, and the centre is a rough estimate.
+    fn one_corner(card: &str, corner: (f32, f32), x: f32, y: f32) -> Sighting {
+        Sighting { corners: vec![corner], ..at(card, x, y) }
     }
 
     /// Plays frames at 10 fps and collects events as "added 7S #1".
@@ -453,10 +486,10 @@ mod tests {
     #[test]
     fn a_card_covered_for_long_returns_instead_of_being_added_again() {
         let mut t = Table::new();
-        let other = at("KD", 600.0, 200.0);
-        t.show(1.0, &[at("7S", 200.0, 200.0), other]);
-        assert_eq!(t.show(5.0, &[other]), ["removed 7S #1"]);
-        assert_eq!(t.show(1.0, &[at("7S", 203.0, 200.0), other]), ["returned 7S #1"]);
+        let other = || at("KD", 600.0, 200.0);
+        t.show(1.0, &[at("7S", 200.0, 200.0), other()]);
+        assert_eq!(t.show(5.0, &[other()]), ["removed 7S #1"]);
+        assert_eq!(t.show(1.0, &[at("7S", 203.0, 200.0), other()]), ["returned 7S #1"]);
     }
 
     #[test]
@@ -510,7 +543,8 @@ mod tests {
         // Sideways on top: both stay readable.
         let mut t = Table::new();
         t.show(1.0, &[at("6S", 200.0, 200.0)]);
-        assert_eq!(t.show(1.0, &[at("6S", 200.0, 200.0), at("9S", 200.0, 201.0)]), ["added 9S #2"]);
+        let sideways = Sighting { corners: vec![(240.0, 170.0), (160.0, 230.0)], ..at("9S", 200.0, 201.0) };
+        assert_eq!(t.show(1.0, &[at("6S", 200.0, 200.0), sideways]), ["added 9S #2"]);
     }
 
     #[test]
@@ -578,6 +612,46 @@ mod tests {
         let mut t = Table::new();
         t.show(2.0, &[doubtful("7S", 200.0, 200.0)]);
         assert_eq!(t.show(6.0, &[]), ["removed 7S #1"]);
+    }
+
+    #[test]
+    fn a_card_is_not_reported_while_it_moves() {
+        let mut t = Table::new();
+        for i in 0..15 {
+            assert!(t.show(0.1, &[at("7C", 200.0 + 20.0 * i as f32, 200.0)]).is_empty(), "blurred cards are misread");
+        }
+        assert_eq!(t.show(1.0, &[at("7S", 500.0, 200.0)]), ["added 7S #1"]);
+    }
+
+    #[test]
+    fn a_half_covered_card_has_not_moved() {
+        let mut t = Table::new();
+        t.show(1.0, &[at("7S", 200.0, 200.0)]);
+        assert!(t.show(5.0, &[one_corner("7S", (171.0, 160.0), 165.0, 175.0)]).is_empty());
+        assert_eq!(t.tracker.cards()[0].x, 200.0, "the better known position is kept");
+    }
+
+    #[test]
+    fn a_known_corner_read_differently_is_not_a_second_card() {
+        // Part of the lower right corner is covered and now looks like another suit.
+        let mut t = Table::new();
+        t.show(1.0, &[at("5D", 200.0, 200.0)]);
+        let events = t.show(
+            6.0,
+            &[one_corner("5D", (170.0, 160.0), 200.0, 200.0), one_corner("5H", (230.0, 240.0), 180.0, 215.0)],
+        );
+        assert!(events.iter().all(|e| e.starts_with("unclear")), "{events:?}");
+        assert_eq!(t.tracker.cards().len(), 1);
+    }
+
+    #[test]
+    fn the_reported_confidence_is_an_average() {
+        let mut t = Tracker::new(TrackerConfig::default());
+        for i in 0..20 {
+            t.update(i as f64 / 10.0, &[at("7S", 200.0, 200.0)]);
+        }
+        t.update(2.0, &[doubtful("7S", 200.0, 200.0)]);
+        assert!(t.cards()[0].confidence > 0.8, "{:?}", t.cards());
     }
 
     #[test]

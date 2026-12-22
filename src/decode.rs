@@ -138,15 +138,26 @@ pub fn merge(mut corners: Vec<Corner>) -> Vec<Detection> {
 /// Corners read as different cards can still be one card with a misread. Two cards
 /// laid crosswise share a centre too, but their corners are then a right angle apart.
 fn same_card(a: &Corner, b: &Corner) -> Option<(bool, f32)> {
-    let gap = distance(center(a), center(b)) / size(a).max(size(b));
     let cos = cos_between(a, b);
     let misread = a.card != b.card;
-    let fits = if misread { gap < 0.08 && cos.abs() > 0.2 } else { gap < 0.3 };
+    let (_, gap) = meet(a, b, if misread { 1.2 } else { 1.7 });
+    let fits = if misread { gap < 0.08 && cos.abs() > 0.2 } else { gap < 0.25 };
     (fits && cos < 0.8).then_some((misread, gap))
 }
 
+/// Where two corners best agree on a centre: the factor to stretch both vectors by, and how far
+/// apart the two centres then are, in card sizes. The network knows the direction of the centre
+/// better than the distance, which it underestimates on large cards, equally for all corners.
+fn meet(a: &Corner, b: &Corner, max_stretch: f32) -> (f32, f32) {
+    let apart = (a.x - b.x, a.y - b.y);
+    let turn = (a.to_center.0 - b.to_center.0, a.to_center.1 - b.to_center.1);
+    let best = -(apart.0 * turn.0 + apart.1 * turn.1) / (turn.0 * turn.0 + turn.1 * turn.1).max(f32::EPSILON);
+    let k = best.clamp(0.85, max_stretch);
+    let gap = (apart.0 + k * turn.0).hypot(apart.1 + k * turn.1) / (k * size(a).max(size(b))).max(f32::EPSILON);
+    (k, gap)
+}
+
 fn to_detection(corners: &[&Corner]) -> Detection {
-    let n = corners.len() as f32;
     let opposite = corners
         .iter()
         .enumerate()
@@ -156,8 +167,9 @@ fn to_detection(corners: &[&Corner]) -> Detection {
         // Two opposite corners fix the centre better than any estimate.
         Some((a, b)) => ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0, distance((a.x, a.y), (b.x, b.y))),
         None => {
-            let mean = |f: &dyn Fn(&Corner) -> f32| corners.iter().map(|c| f(c)).sum::<f32>() / n;
-            (mean(&|c| center(c).0), mean(&|c| center(c).1), mean(&size))
+            let k = if corners.len() > 1 { meet(corners[0], corners[1], 1.7).0 } else { 1.0 };
+            let mean = |f: &dyn Fn(&Corner) -> f32| corners.iter().map(|c| f(c)).sum::<f32>() / corners.len() as f32;
+            (mean(&|c| c.x + k * c.to_center.0), mean(&|c| c.y + k * c.to_center.1), k * mean(&size))
         }
     };
     let votes = |card: Card| corners.iter().filter(|c| c.card == card).map(|c| c.confidence).sum::<f32>();
@@ -178,10 +190,6 @@ fn to_detection(corners: &[&Corner]) -> Detection {
 fn cos_between(a: &Corner, b: &Corner) -> f32 {
     let dot = a.to_center.0 * b.to_center.0 + a.to_center.1 * b.to_center.1;
     4.0 * dot / (size(a) * size(b)).max(f32::EPSILON)
-}
-
-fn center(c: &Corner) -> (f32, f32) {
-    (c.x + c.to_center.0, c.y + c.to_center.1)
 }
 
 fn size(c: &Corner) -> f32 {
@@ -304,6 +312,19 @@ mod tests {
         assert_eq!(found[0].corners.len(), 4);
         assert!((found[0].x - 140.0).abs() < 2.0 && (found[0].y - 160.0).abs() < 2.0, "{:?}", found[0]);
         assert!((found[0].size - 144.0).abs() < 5.0, "{:?}", found[0]);
+    }
+
+    #[test]
+    fn corners_that_all_underestimate_the_distance_are_still_one_card() {
+        // Seen on real photos of large cards: right direction, a third too short.
+        let found = merge(vec![
+            corner("7S", 100.0, 100.0, 27.0, 40.0),
+            corner("7S", 180.0, 100.0, -26.0, 40.0),
+            corner("7S", 180.0, 220.0, -27.0, -41.0),
+            corner("7S", 100.0, 220.0, 25.0, -40.0),
+        ]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0].x - 140.0).abs() < 2.0 && (found[0].y - 160.0).abs() < 2.0, "{:?}", found[0]);
     }
 
     #[test]

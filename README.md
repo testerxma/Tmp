@@ -96,8 +96,9 @@ capture.rs         detector.rs          decode.rs         tracker.rs           e
 
 ## Status
 
-Work in progress: `models/cards.onnx` is an unfinished training checkpoint. It finds
-cards but often misreads their value, so `tests/video.rs` does not pass yet.
+Training is still going on. With the current model the rendered video in `tests/data`
+is read without a wrong card. On photos of a French deck the right card is found, but
+large cards are still counted several times.
 
 ## Training
 

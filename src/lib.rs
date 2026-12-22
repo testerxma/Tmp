@@ -59,7 +59,14 @@ impl CardEye {
         let sightings: Vec<_> = self
             .seen
             .iter()
-            .map(|d| Sighting { card: d.card, x: d.x, y: d.y, size: d.size, confidence: d.confidence })
+            .map(|d| Sighting {
+                card: d.card,
+                x: d.x,
+                y: d.y,
+                size: d.size,
+                confidence: d.confidence,
+                corners: d.corners.clone(),
+            })
             .collect();
         let changes = self.tracker.update(frame.time, &sightings);
         Ok(event::events(&self.config, (frame.width, frame.height), frame.time, &changes, &self.tracker.cards()))
