@@ -106,30 +106,104 @@ pub fn merge(mut corners: Vec<Corner>) -> Vec<Detection> {
         }
     }
 
-    // Corners of one card point at the same centre from different sides.
+    let mut found = vec![];
+    while let Some(members) = most_complete_card(&kept) {
+        found.push(to_detection(&members.iter().map(|i| &kept[*i]).collect::<Vec<_>>()));
+        kept = kept.into_iter().enumerate().filter(|(i, _)| !members.contains(i)).map(|(_, c)| c).collect();
+    }
+    found.extend(pair_up(&kept).iter().map(|members| to_detection(members)));
+    found
+}
+
+/// How far a vector may be off the true one, as a fraction of its length: with nothing but
+/// two opposite corners to go by, and when more corners complete the rectangle of a card.
+const MAX_MISFIT: f32 = 0.42;
+const MAX_MISFIT_COMPLETED: f32 = 0.65;
+
+/// The card that explains most corners: two opposite ones with the same value, and on French decks
+/// also those where such a card has its other two. Returns their indices.
+///
+/// Positions are precise and vectors are not, so a card's shape decides, not where the vectors end.
+fn most_complete_card(corners: &[Corner]) -> Option<Vec<usize>> {
+    let mut best: Option<((usize, usize, f32), Vec<usize>)> = None;
+    for (i, a) in corners.iter().enumerate() {
+        for (j, b) in corners.iter().enumerate().skip(i + 1) {
+            if a.card != b.card {
+                continue;
+            }
+            let center = ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+            let misfit = misfit(a, center).max(misfit(b, center));
+            if misfit > MAX_MISFIT_COMPLETED {
+                continue;
+            }
+            // Of any value: a corner that lies there cannot be another card's, because
+            // whichever of the two cards is on top would hide a corner of the other.
+            let others = (0..corners.len()).filter(|k| *k != i && *k != j && is_vertex(&corners[*k], a, center));
+            let (left, right): (Vec<usize>, Vec<usize>) = others.partition(|k| is_left(&corners[*k], a, center));
+            let reach = distance((a.x, a.y), center);
+            let mut members = vec![i, j];
+            for side in [left, right] {
+                let off = |k: &usize| (distance((corners[*k].x, corners[*k].y), center) / reach - 1.0).abs();
+                let fit = |k: &usize| (corners[*k].card == a.card, -off(k));
+                members.extend(side.into_iter().max_by(|k, l| fit(k).partial_cmp(&fit(l)).expect("numbers")));
+            }
+            if misfit > MAX_MISFIT && members.len() < 3 {
+                continue;
+            }
+            let same = members.iter().filter(|k| corners[**k].card == a.card).count();
+            let rank = (same, members.len(), -misfit);
+            if best.as_ref().is_none_or(|(r, _)| rank > *r) {
+                best = Some((rank, members));
+            }
+        }
+    }
+    best.map(|(_, members)| members)
+}
+
+/// How far off the vector of `c` is if its card is centred at `center`, relative to the distance.
+fn misfit(c: &Corner, center: (f32, f32)) -> f32 {
+    distance((c.x + c.to_center.0, c.y + c.to_center.1), center) / distance((c.x, c.y), center).max(f32::EPSILON)
+}
+
+/// Whether `c` lies where the card with corner `a` and centre `center` has one of its other corners.
+fn is_vertex(c: &Corner, a: &Corner, center: (f32, f32)) -> bool {
+    let to_c = (c.x - center.0, c.y - center.1);
+    let to_a = (a.x - center.0, a.y - center.1);
+    let (long, half) = (to_c.0.hypot(to_c.1), to_a.0.hypot(to_a.1));
+    // The diagonals between the indices of an upright card cross at about 64 degrees.
+    let diagonals = (to_c.0 * to_a.0 + to_c.1 * to_a.1).abs() / (long * half).max(f32::EPSILON);
+    let inward = -(to_c.0 * c.to_center.0 + to_c.1 * c.to_center.1) / (long * size(c) / 2.0).max(f32::EPSILON);
+    (0.7..1.15).contains(&(long / half.max(f32::EPSILON))) && (0.25..0.7).contains(&diagonals) && inward > 0.5
+}
+
+fn is_left(c: &Corner, a: &Corner, center: (f32, f32)) -> bool {
+    (a.x - center.0) * (c.y - center.1) - (a.y - center.1) * (c.x - center.0) < 0.0
+}
+
+/// Groups what is left: neighbouring corners of half-covered cards, and opposite ones that disagree.
+fn pair_up(corners: &[Corner]) -> Vec<Vec<&Corner>> {
     let mut pairs = vec![];
-    for (i, a) in kept.iter().enumerate() {
-        for (j, b) in kept.iter().enumerate().skip(i + 1) {
+    for (i, a) in corners.iter().enumerate() {
+        for (j, b) in corners.iter().enumerate().skip(i + 1) {
             if let Some(gap) = same_card(a, b) {
                 pairs.push((gap, i, j));
             }
         }
     }
     pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("distances are numbers"));
-    let mut group: Vec<usize> = (0..kept.len()).collect();
+    let mut group: Vec<usize> = (0..corners.len()).collect();
     for (_, i, j) in pairs {
         let (gi, gj) = (group[i], group[j]);
-        let members = |g: usize| (0..kept.len()).filter(|k| group[*k] == g).collect::<Vec<_>>();
+        let members = |g: usize| (0..corners.len()).filter(|k| group[*k] == g).collect::<Vec<_>>();
         let (left, right) = (members(gi), members(gj));
-        let fits = left.iter().all(|a| right.iter().all(|b| same_card(&kept[*a], &kept[*b]).is_some()));
+        let fits = left.iter().all(|a| right.iter().all(|b| same_card(&corners[*a], &corners[*b]).is_some()));
         if gi != gj && fits {
             right.into_iter().for_each(|k| group[k] = gi);
         }
     }
-    (0..kept.len())
-        .map(|g| (0..kept.len()).filter(|k| group[*k] == g).map(|k| &kept[k]).collect::<Vec<_>>())
+    (0..corners.len())
+        .map(|g| (0..corners.len()).filter(|k| group[*k] == g).map(|k| &corners[k]).collect::<Vec<_>>())
         .filter(|members| !members.is_empty())
-        .map(|members| to_detection(&members))
         .collect()
 }
 
@@ -158,11 +232,12 @@ fn meet(a: &Corner, b: &Corner, max_stretch: f32) -> (f32, f32) {
 }
 
 fn to_detection(corners: &[&Corner]) -> Detection {
-    let opposite = corners
-        .iter()
-        .enumerate()
-        .flat_map(|(i, a)| corners[i + 1..].iter().map(move |b| (*a, *b)))
-        .find(|(a, b)| cos_between(a, b) < -0.85);
+    let opposite =
+        corners.iter().enumerate().flat_map(|(i, a)| corners[i + 1..].iter().map(move |b| (*a, *b))).find(|(a, b)| {
+            let center = ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+            misfit(a, center).max(misfit(b, center))
+                <= if corners.len() > 2 { MAX_MISFIT_COMPLETED } else { MAX_MISFIT }
+        });
     let (x, y, size) = match opposite {
         // Two opposite corners fix the centre better than any estimate.
         Some((a, b)) => ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0, distance((a.x, a.y), (b.x, b.y))),
@@ -325,6 +400,93 @@ mod tests {
         ]);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!((found[0].x - 140.0).abs() < 2.0 && (found[0].y - 160.0).abs() < 2.0, "{:?}", found[0]);
+    }
+
+    #[test]
+    fn four_corners_read_on_real_photos_are_one_card() {
+        // As the network read them: the corners are in the right place, but the vectors are rough.
+        let photos = [
+            ("10H", [(382, 398, 301, 485), (238, 414, 338, 481), (394, 598, 320, 539), (266, 618, 337, 528)]),
+            ("2H", [(298, 322, 390, 416), (410, 322, 331, 407), (298, 506, 390, 408), (414, 506, 315, 400)]),
+            ("2S", [(162, 234, 262, 334), (398, 234, 310, 327), (158, 610, 246, 523), (390, 614, 289, 516)]),
+            ("4H", [(274, 350, 346, 397), (362, 350, 319, 432), (402, 486, 327, 431), (298, 498, 342, 423)]),
+            ("6H", [(386, 314, 298, 398), (266, 318, 359, 395), (390, 510, 323, 421), (270, 514, 337, 427)]),
+            ("8H", [(406, 250, 412, 360), (142, 258, 259, 366), (146, 686, 190, 569), (414, 686, 301, 573)]),
+            ("AS", [(250, 218, 363, 309), (486, 222, 373, 324), (250, 598, 323, 506), (486, 602, 385, 515)]),
+            ("KS", [(238, 326, 285, 376), (362, 334, 293, 379), (358, 530, 316, 472), (234, 534, 281, 494)]),
+        ];
+        for (name, read) in photos {
+            let at = |(x, y, cx, cy): (i32, i32, i32, i32)| {
+                corner(name, x as f32, y as f32, (cx - x) as f32, (cy - y) as f32)
+            };
+            let found = merge(read.map(at).to_vec());
+            assert_eq!(found.len(), 1, "{name}: {found:?}");
+            assert_eq!(found[0].corners.len(), 4, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_misread_corner_where_the_card_must_have_one_is_not_another_card() {
+        // Two real photos: a jack whose top left V was read as D, and a five read as a three.
+        let jack = merge(vec![
+            reading("QH", 0.79, 230.0, 302.0, 66.0, 70.0),
+            reading("JH", 0.92, 382.0, 302.0, -75.0, 72.0),
+            reading("JH", 0.84, 234.0, 546.0, 77.0, -82.0),
+        ]);
+        assert_eq!(jack.len(), 1, "{jack:?}");
+        assert_eq!(jack[0].card, card("JH"));
+        assert!(jack[0].confidence < 0.8, "the doubt must show: {jack:?}");
+        let five = merge(vec![
+            reading("5S", 1.0, 170.0, 234.0, 90.0, 116.0),
+            reading("5S", 0.5, 406.0, 250.0, -33.0, 97.0),
+            reading("3S", 0.62, 150.0, 622.0, 65.0, -109.0),
+            reading("5S", 0.99, 390.0, 634.0, -88.0, -117.0),
+        ]);
+        assert_eq!(five.len(), 1, "{five:?}");
+        assert_eq!(five[0].card, card("5S"));
+    }
+
+    #[test]
+    fn identical_four_cornered_cards_with_rough_vectors_stay_two() {
+        // Side by side with hardly a gap, then half on top of each other.
+        for (dx, hidden) in [(105.0, false), (45.0, true)] {
+            let mut read = vec![];
+            for (x, lower) in [(100.0, true), (100.0 + dx, false)] {
+                read.push(corner("7S", x, 100.0, 52.0, 58.0));
+                read.push(corner("7S", x, 220.0, 47.0, -66.0));
+                if !(lower && hidden) {
+                    read.push(corner("7S", x + 80.0, 100.0, -30.0, 52.0));
+                    read.push(corner("7S", x + 80.0, 220.0, -34.0, -48.0));
+                }
+            }
+            let found = merge(read);
+            assert_eq!(found.len(), 2, "moved by {dx}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn the_right_one_of_two_close_corners_completes_a_card() {
+        // Two sevens on top of each other, 21 px apart. The lower one shows a single corner.
+        let found = merge(vec![
+            corner("7S", 100.0, 100.0, 40.0, 60.0),
+            corner("7S", 180.0, 100.0, -40.0, 60.0),
+            corner("7S", 180.0, 220.0, -40.0, -60.0),
+            corner("7S", 100.0, 220.0, 40.0, -60.0),
+            reading("7S", 0.99, 195.0, 85.0, -40.0, 60.0),
+        ]);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].corners.contains(&(180.0, 100.0)), "{found:?}");
+    }
+
+    #[test]
+    fn a_card_laid_crosswise_over_another_stays_a_card_of_its_own() {
+        let found = merge(vec![
+            corner("7S", 100.0, 100.0, 40.0, 60.0),
+            corner("7S", 180.0, 220.0, -40.0, -60.0),
+            corner("6D", 202.0, 121.0, -60.0, 41.0),
+            corner("6D", 82.0, 201.0, 58.0, -40.0),
+        ]);
+        assert_eq!(found.len(), 2, "{found:?}");
     }
 
     #[test]

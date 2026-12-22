@@ -96,9 +96,12 @@ capture.rs         detector.rs          decode.rs         tracker.rs           e
 
 ## Status
 
-Training is still going on. With the current model the rendered video in `tests/data`
-is read without a wrong card. On photos of a French deck the right card is found, but
-large cards are still counted several times.
+Training is still going on. With the current model:
+
+- The rendered video in `tests/data` is read without a mistake, from the file and as a live stream.
+- 41 phone photos of a French deck, one card each, 640 pixels wide: the right card is found in all
+  of them, and nothing else is reported in 37. These photos were used to improve the program, so
+  expect less on new ones.
 
 ## Training
 

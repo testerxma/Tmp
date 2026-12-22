@@ -88,7 +88,8 @@ fn ffmpeg_args(source: &Source, options: &CaptureOptions, os: Os) -> Vec<String>
         }
         Source::Stream(url) => {
             // Not `-fflags nobuffer`: it throws away the start of the stream, up to the next key frame.
-            add(&["-flags", "low_delay"]);
+            // Left alone, ffmpeg studies a stream for five seconds before it shows anything.
+            add(&["-flags", "low_delay", "-analyzeduration", "1000000"]);
             if url.starts_with("rtsp") {
                 add(&["-rtsp_transport", "tcp"]);
             }
@@ -396,13 +397,16 @@ mod tests {
             .args(["-g", "15", "-f", "mpegts", &url])
             .spawn()
             .unwrap();
+        let opened = Instant::now();
         let mut capture = Capture::open(Source::Stream(url), options()).unwrap();
         let first = capture.next_frame().unwrap().unwrap();
+        let blind = opened.elapsed();
         std::thread::sleep(Duration::from_secs(1));
         let waited = Instant::now();
         let second = capture.next_frame().unwrap().unwrap();
         let _ = sender.kill();
         let _ = sender.wait();
+        assert!(blind < Duration::from_secs(4), "cards dealt while a stream opens are missed: {blind:?}");
         assert!(waited.elapsed() < Duration::from_millis(300));
         assert!(second.time - first.time > 0.7, "{} then {}", first.time, second.time);
     }

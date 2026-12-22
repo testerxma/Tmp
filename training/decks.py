@@ -137,8 +137,9 @@ def procedural_deck(rng, fonts, court):
     inset = rng.uniform(-.03, .07)                       # pushes pips towards the middle
     white = np.array([rng.uniform(228, 255) for _ in range(3)], np.float32)
     frame = rng.random() < .5
-    french = rng.random() < .3                          # 1 V D R instead of A J Q K
+    french = rng.random() < .4                          # 1 V D R instead of A J Q K
     four_corners = rng.random() < (.8 if french else .1)
+    full_art = rng.random() < (.7 if french else .15)    # court art up to the index, with a big suit beside it
     names = [{"A": "1", "J": "V", "Q": "D", "K": "R"}.get(r, r) if french else r for r in RANKS]
     if rng.random() < .1:
         white *= np.array([rng.uniform(.6, .9), rng.uniform(.85, 1), 1], np.float32)  # yellowed
@@ -150,7 +151,9 @@ def procedural_deck(rng, fonts, court):
             if rank in "JQK":
                 art = court[(r, s)]
                 h, w = int(CARD_H * rng.uniform(.70, .80)), int(CARD_W * rng.uniform(.54, .66))
-                y, x = (CARD_H - h) // 2, (CARD_W - w) // 2
+                if full_art:
+                    h, w = int(CARD_H * rng.uniform(.86, .93)), int(CARD_W * rng.uniform(.80, .90))
+                y, x = y_art, x_art = (CARD_H - h) // 2, (CARD_W - w) // 2
                 img[y:y + h, x:x + w] = cv2.resize(art, (w, h), interpolation=cv2.INTER_AREA)
                 if frame:
                     cv2.rectangle(img, (x, y), (x + w, y + h), color, 1, cv2.LINE_AA)
@@ -164,6 +167,13 @@ def procedural_deck(rng, fonts, court):
             rm, sm = glyph_mask(names[r], font, w10, rh), suit_mask(suit, sw, sh)
             c = max(cx, w10 / 2 + 3)
             for _ in range(2):
+                if full_art and rank in "JQK":
+                    edge, low = c + max(w10, sw) / 2 + 3, top + rh + gap + sh + 3
+                    for x in (0, CARD_W - edge) if four_corners else (0,):
+                        cv2.rectangle(img, (int(x), 0), (int(x + edge), int(low)), tuple(map(float, white)), -1)
+                    paint(img, suit_mask(suit, int(pip_h * .9), int(pip_h * 1.1)), edge + pip_h * .5, top + pip_h * .6, color)
+                    if frame:
+                        cv2.rectangle(img, (x_art, y_art), (CARD_W - x_art, CARD_H - y_art), color, 1, cv2.LINE_AA)
                 for x in (c, CARD_W - c) if four_corners else (c,):
                     paint(img, rm, x, top + rh / 2, color)
                     paint(img, sm, x, top + rh + gap + sh / 2, color)
