@@ -99,9 +99,9 @@ capture.rs         detector.rs          decode.rs         tracker.rs           e
 Training is still going on. With the current model:
 
 - The rendered video in `tests/data` is read without a mistake, from the file and as a live stream.
-- 41 phone photos of a French deck, one card each, 640 pixels wide: the right card is found in all
-  of them, and nothing else is reported in 37. These photos were used to improve the program, so
-  expect less on new ones.
+- 41 phone photos of a French deck, one card each, 640 pixels wide: the right card is found in 40,
+  and nothing else is reported in 37. One photo is read as a wrong card with confidence. These
+  photos were used to improve the program, so expect less on new ones.
 
 ## Training
 
