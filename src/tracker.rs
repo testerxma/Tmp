@@ -222,6 +222,11 @@ impl Tracker {
         out
     }
 
+    /// Whether `s` is only one more reading of a card that has been reported, at the place where it lies.
+    pub fn knows(&self, s: &Sighting) -> bool {
+        self.tracks.iter().any(|t| t.confirmed && t.state.card == s.card && t.moved_to(s) < MOVED)
+    }
+
     /// Pairs each sighting with the nearest track of the same card, or starts a new track.
     fn match_sightings(&mut self, time: f64, seen: &[Sighting], events: &mut Vec<(Change, Tracked)>) {
         let mut pairs = vec![];
@@ -552,6 +557,23 @@ mod tests {
         let mut t = Table::new();
         t.show(1.0, &[at("6S", 200.0, 200.0)]);
         assert_eq!(t.show(1.0, &[at("9S", 201.0, 200.0)]), ["added 9S #2"]);
+    }
+
+    #[test]
+    fn a_reported_card_needs_no_closer_look_until_something_changes() {
+        let mut t = Table::new();
+        assert!(!t.tracker.knows(&at("6S", 200.0, 200.0)));
+        t.show(1.0, &[at("6S", 200.0, 200.0)]);
+        assert!(t.tracker.knows(&at("6S", 202.0, 200.0)));
+        assert!(!t.tracker.knows(&at("6C", 200.0, 200.0)), "another value");
+        assert!(!t.tracker.knows(&at("6S", 240.0, 200.0)), "another place");
+    }
+
+    #[test]
+    fn a_card_that_is_only_unclear_still_needs_a_closer_look() {
+        let mut t = Table::new();
+        t.show(10.0, &[doubtful("7S", 200.0, 200.0)]);
+        assert!(!t.tracker.knows(&doubtful("7S", 200.0, 200.0)));
     }
 
     fn doubtful(card: &str, x: f32, y: f32) -> Sighting {

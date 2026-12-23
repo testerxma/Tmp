@@ -19,6 +19,7 @@
 
 pub mod capture;
 pub mod card;
+pub mod closer;
 pub mod config;
 pub mod decode;
 pub mod detector;
@@ -29,6 +30,7 @@ pub mod tracker;
 use anyhow::Result;
 
 use capture::Frame;
+use closer::Dismissed;
 use config::Config;
 use decode::Detection;
 use detector::Detector;
@@ -41,6 +43,8 @@ pub struct CardEye {
     detector: Detector,
     tracker: Tracker,
     seen: Vec<Detection>,
+    frames: u64,
+    dismissed: Dismissed,
 }
 
 impl CardEye {
@@ -49,25 +53,27 @@ impl CardEye {
             detector: Detector::new(config.min_confidence)?,
             tracker: Tracker::new(config.tracker.clone()),
             seen: vec![],
+            frames: 0,
+            dismissed: Dismissed::default(),
             config,
         })
     }
 
     /// Reads the next frame of a video. Frames must come in order of time.
     pub fn process(&mut self, frame: &Frame) -> Result<Vec<Event>> {
-        self.seen = self.detector.detect(frame, self.config.region)?;
-        let sightings: Vec<_> = self
-            .seen
-            .iter()
-            .map(|d| Sighting {
-                card: d.card,
-                x: d.x,
-                y: d.y,
-                size: d.size,
-                confidence: d.confidence,
-                corners: d.corners.clone(),
-            })
-            .collect();
+        // Four views a quarter turn apart, other ones for each frame.
+        let turn = (self.frames % 4) as f32 * 22.5;
+        let angles = [turn, turn + 90.0, turn + 180.0, turn + 270.0];
+        self.frames += 1;
+        let tracker = &self.tracker;
+        self.seen = self.detector.detect(
+            frame,
+            self.config.region,
+            &angles,
+            |card| tracker.knows(&Sighting::from(card)),
+            &mut self.dismissed,
+        )?;
+        let sightings: Vec<_> = self.seen.iter().map(Sighting::from).collect();
         let changes = self.tracker.update(frame.time, &sightings);
         Ok(event::events(&self.config, (frame.width, frame.height), frame.time, &changes, &self.tracker.cards()))
     }
@@ -84,5 +90,11 @@ impl CardEye {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+}
+
+impl From<&Detection> for Sighting {
+    fn from(d: &Detection) -> Self {
+        Self { card: d.card, x: d.x, y: d.y, size: d.size, confidence: d.confidence, corners: d.corners.clone() }
     }
 }

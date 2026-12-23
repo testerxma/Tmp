@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -102,6 +103,14 @@ fn run(args: Run) -> Result<()> {
     };
     let options = CaptureOptions { width: config.width, fps: config.fps, camera_size: args.camera_size };
     let mut frames = Capture::open(source, options)?;
+    // Without this a stopped program leaves ffmpeg running, which keeps the camera or the port.
+    let (stop, asked) = (frames.stopper(), AtomicBool::new(false));
+    ctrlc::set_handler(move || {
+        if asked.swap(true, Ordering::Relaxed) {
+            std::process::exit(130); // asked twice: it must be stuck
+        }
+        stop();
+    })?;
     let mut eye = CardEye::new(config)?;
     let mut sinks: Vec<VideoSink> = vec![];
     let (mut count, mut busy) = (0u32, Duration::ZERO);
@@ -150,10 +159,11 @@ fn image(files: Vec<PathBuf>, config: Option<PathBuf>, width: Option<u32>) -> Re
     let mut config = load(config)?;
     config.width = width.unwrap_or(config.width);
     let mut detector = cardeye::detector::Detector::new(config.min_confidence)?;
+    let angles: Vec<f32> = (0..12).map(|i| i as f32 * 30.0).collect();
     for path in files {
         let options = CaptureOptions { width: config.width, fps: 25.0, camera_size: None };
         let frame = Capture::open(Source::File(path.clone()), options)?.next_frame()?.context("empty picture")?;
-        let mut cards = detector.detect(&frame, config.region)?;
+        let mut cards = detector.detect(&frame, config.region, &angles, |_| false, &mut Default::default())?;
         cards.sort_by(|a, b| a.x.total_cmp(&b.x));
         let cards: Vec<_> = cards
             .iter()

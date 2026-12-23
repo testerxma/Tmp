@@ -11,6 +11,8 @@ use crate::card::Card;
 pub const CHANNELS: usize = 22;
 /// Input pixels per output cell.
 pub const STRIDE: f32 = 4.0;
+/// Colour where there is no picture: the value the network treats as zero.
+pub const PADDING: f32 = 128.0;
 const VECTOR_UNIT: f32 = 64.0;
 /// A corner whose value is less certain than this is not worth a guess.
 const MIN_READABLE: f32 = 0.2;
@@ -170,10 +172,12 @@ fn is_vertex(c: &Corner, a: &Corner, center: (f32, f32)) -> bool {
     let to_c = (c.x - center.0, c.y - center.1);
     let to_a = (a.x - center.0, a.y - center.1);
     let (long, half) = (to_c.0.hypot(to_c.1), to_a.0.hypot(to_a.1));
-    // The diagonals between the indices of an upright card cross at about 64 degrees.
+    // The diagonals between the indices of a card cross at about 64 degrees, seen at a flat angle at up to
+    // 90. But then it can also be the corner of a card laid crosswise, so its value has to be the same.
+    let least = if c.card == a.card { 0.0 } else { 0.25 };
     let diagonals = (to_c.0 * to_a.0 + to_c.1 * to_a.1).abs() / (long * half).max(f32::EPSILON);
     let inward = -(to_c.0 * c.to_center.0 + to_c.1 * c.to_center.1) / (long * size(c) / 2.0).max(f32::EPSILON);
-    (0.7..1.15).contains(&(long / half.max(f32::EPSILON))) && (0.25..0.7).contains(&diagonals) && inward > 0.5
+    (0.7..1.15).contains(&(long / half.max(f32::EPSILON))) && (least..0.7).contains(&diagonals) && inward > 0.5
 }
 
 fn is_left(c: &Corner, a: &Corner, center: (f32, f32)) -> bool {
@@ -570,5 +574,14 @@ mod tests {
     fn different_cards_with_the_same_centre_stay_two() {
         let found = merge(vec![corner("7S", 100.0, 100.0, 40.0, 60.0), corner("6D", 200.0, 120.0, -60.0, 40.0)]);
         assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn a_four_corner_card_seen_at_a_flat_angle_is_one_card() {
+        // From a photo: the far side is shorter, and the card looks almost square.
+        let corners = [(255.0, 338.0), (396.0, 334.0), (424.0, 512.0), (238.0, 520.0)];
+        let found = merge(corners.map(|(x, y)| corner("9H", x, y, 0.8 * (330.0 - x), 0.8 * (425.0 - y))).to_vec());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].corners.len(), 4);
     }
 }

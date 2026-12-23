@@ -5,14 +5,17 @@ use ort::session::Session;
 use ort::value::TensorRef;
 
 use crate::capture::Frame;
-use crate::decode::{self, CHANNELS, Detection};
+use crate::closer::{self, Dismissed, SIDE, View};
+use crate::decode::{self, CHANNELS, Corner, Detection, PADDING};
 
 /// Trained by the scripts in `training/`, and built into the program.
 const MODEL: &[u8] = include_bytes!("../models/cards.onnx");
 /// The network halves its input four times.
 const MULTIPLE: usize = 16;
-/// Colour outside the picture: the value the network treats as zero.
-const PADDING: f32 = 128.0;
+/// A closer look can show that a card is larger or lies elsewhere. Then it needs another one.
+const MAX_LOOKS: usize = 3;
+/// Two views show the same corner if it is this close, in card sizes.
+const SAME_CORNER: f32 = 0.1;
 
 pub struct Detector {
     session: Session,
@@ -29,24 +32,88 @@ impl Detector {
     }
 
     /// Cards inside `region` (x, y, width, height as fractions), in frame pixels.
-    pub fn detect(&mut self, frame: &Frame, region: [f32; 4]) -> Result<Vec<Detection>> {
+    ///
+    /// Every card but those that are `known` gets a closer look from each of the `angles`, in degrees.
+    /// `dismissed` carries what was found to be no card from one frame of a video to the next.
+    pub fn detect(
+        &mut self,
+        frame: &Frame,
+        region: [f32; 4],
+        angles: &[f32],
+        known: impl Fn(&Detection) -> bool,
+        dismissed: &mut Dismissed,
+    ) -> Result<Vec<Detection>> {
         let area = pixels(frame, region);
         let (width, height) = (area.width.next_multiple_of(MULTIPLE), area.height.next_multiple_of(MULTIPLE));
         fill_input(&mut self.input, frame, &area, width, height);
+        let mut corners = self.corners(width, height)?;
+        for c in &mut corners {
+            (c.x, c.y) = (c.x + area.x as f32, c.y + area.y as f32);
+        }
+        let mut cards = decode::merge(corners.clone());
+        dismissed.forget_old(frame.time);
+        if cards.iter().any(|d| dismissed.contains(d)) {
+            cards.retain(|d| dismissed.contains(d));
+            corners.retain(|c| !cards.iter().any(|d| d.corners.contains(&(c.x, c.y))));
+            cards = decode::merge(corners.clone());
+        }
+        let mut looked_at: Vec<Detection> = vec![];
+        for _ in 0..if angles.is_empty() { 0 } else { MAX_LOOKS } {
+            let done = |d: &Detection| known(d) || looked_at.iter().any(|l| closer::same_view(l, d));
+            let (settled, open): (Vec<_>, Vec<_>) = cards.iter().cloned().partition(done);
+            if open.is_empty() {
+                break;
+            }
+            let mut again = vec![];
+            for card in &open {
+                let found = self.look_closer(frame, &area, card, angles)?;
+                let near = |c: &Corner, at: &(f32, f32)| (c.x - at.0).hypot(c.y - at.1) < SAME_CORNER * card.size;
+                if !card.corners.iter().any(|at| found.iter().any(|c| near(c, at))) {
+                    dismissed.add(card.clone(), frame.time);
+                }
+                again.extend(found);
+            }
+            // What was read again replaces the reading before.
+            corners.retain(|c| {
+                let at = (c.x, c.y);
+                settled.iter().any(|d| d.corners.contains(&at)) || !open.iter().any(|d| closer::covers(d, at))
+            });
+            corners.extend(again);
+            cards = decode::merge(corners.clone());
+            looked_at.extend(open);
+        }
+        Ok(cards)
+    }
+
+    /// What the views of `card` agree on.
+    fn look_closer(&mut self, frame: &Frame, area: &Area, card: &Detection, angles: &[f32]) -> Result<Vec<Corner>> {
+        let region = [area.x, area.y, area.width, area.height];
+        let cut = |angle: &f32| {
+            let (view, mut input) = (View::new(card, *angle), vec![]);
+            view.cut(&mut input, frame, region);
+            (view, input)
+        };
+        let cut = &cut;
+        let views: Vec<_> = std::thread::scope(|threads| {
+            let started: Vec<_> = angles.iter().map(|angle| threads.spawn(move || cut(angle))).collect();
+            started.into_iter().map(|t| t.join().expect("cutting a view does not panic")).collect()
+        });
+        let mut seen = vec![];
+        for (view, input) in views {
+            self.input = input;
+            let corners = self.corners(SIDE, SIDE)?.into_iter().map(|c| view.corner_to_frame(c));
+            seen.push(corners.filter(|c| closer::covers(card, (c.x, c.y))).collect());
+        }
+        Ok(closer::agree(seen, SAME_CORNER * card.size))
+    }
+
+    /// Runs the network on `self.input`.
+    fn corners(&mut self, width: usize, height: usize) -> Result<Vec<Corner>> {
         let tensor = TensorRef::from_array_view(([1, 3, height, width], &self.input[..]))?;
         let outputs = self.session.run(ort::inputs![tensor])?;
         let (shape, cells) = outputs[0].try_extract_tensor::<f32>()?;
         anyhow::ensure!(shape.len() == 4 && shape[1] == CHANNELS as i64, "unexpected network output {shape:?}");
-        let corners = decode::corners(cells, shape[2] as usize, shape[3] as usize, self.min_confidence);
-        let mut cards = decode::merge(corners);
-        for card in &mut cards {
-            card.x += area.x as f32;
-            card.y += area.y as f32;
-            for corner in &mut card.corners {
-                *corner = (corner.0 + area.x as f32, corner.1 + area.y as f32);
-            }
-        }
-        Ok(cards)
+        Ok(decode::corners(cells, shape[2] as usize, shape[3] as usize, self.min_confidence))
     }
 }
 

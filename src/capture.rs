@@ -138,7 +138,7 @@ struct State {
     ffmpeg: Option<Child>,
     /// Set once no more frames will come, with the reason if it is a failure.
     over: Option<Option<String>>,
-    dropped: bool,
+    stopped: bool,
 }
 
 impl State {
@@ -146,6 +146,16 @@ impl State {
         if let Some(child) = &mut self.ffmpeg {
             let _ = child.kill();
         }
+    }
+}
+
+impl Shared {
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.stopped = true;
+        state.stop_ffmpeg();
+        drop(state);
+        self.changed.notify_all();
     }
 }
 
@@ -168,10 +178,19 @@ impl Capture {
         Ok(Self { shared, reader: Some(reader), live })
     }
 
-    /// Waits for the next frame. `None` when a recording is over.
+    /// Ends the capture from another thread: `next_frame` then returns `None`.
+    pub fn stopper(&self) -> impl Fn() + Send + 'static {
+        let shared = self.shared.clone();
+        move || shared.stop()
+    }
+
+    /// Waits for the next frame. `None` when a recording is over or the capture was stopped.
     pub fn next_frame(&mut self) -> Result<Option<Frame>> {
         let mut state = self.shared.state.lock().unwrap();
         loop {
+            if state.stopped {
+                return Ok(None);
+            }
             if let Some(frame) = state.frames.pop_front() {
                 self.shared.changed.notify_all();
                 return Ok(Some(frame));
@@ -192,11 +211,7 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        let mut state = self.shared.state.lock().unwrap();
-        state.dropped = true;
-        state.stop_ffmpeg();
-        drop(state);
-        self.shared.changed.notify_all();
+        self.shared.stop();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -214,7 +229,7 @@ fn read_source(shared: &Shared, source: &Source, options: &CaptureOptions, live:
             frames += 1;
             live
         });
-        if shared.state.lock().unwrap().dropped {
+        if shared.state.lock().unwrap().stopped {
             return Ok(());
         }
         // A live source that never worked is a wrong name or address, not a bad connection.
@@ -257,7 +272,7 @@ fn run_ffmpeg(
     {
         let mut state = shared.state.lock().unwrap();
         state.ffmpeg = Some(child);
-        if state.dropped {
+        if state.stopped {
             state.stop_ffmpeg();
         }
     }
@@ -273,10 +288,10 @@ fn run_ffmpeg(
         if live {
             state.frames.clear();
         }
-        while state.frames.len() >= BACKLOG && !state.dropped {
+        while state.frames.len() >= BACKLOG && !state.stopped {
             state = shared.changed.wait(state).unwrap();
         }
-        if state.dropped {
+        if state.stopped {
             break Ok(());
         }
         state.frames.push_back(frame);
@@ -284,7 +299,7 @@ fn run_ffmpeg(
     };
 
     let mut child = shared.state.lock().unwrap().ffmpeg.take().expect("only this function takes it");
-    if read.is_err() || shared.state.lock().unwrap().dropped {
+    if read.is_err() || shared.state.lock().unwrap().stopped {
         let _ = child.kill();
     }
     let status = child.wait()?;
