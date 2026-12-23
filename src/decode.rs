@@ -130,7 +130,8 @@ type Rank = (bool, usize, usize, f32);
 /// also those where such a card has its other two. Returns their indices.
 ///
 /// Opposite corners with different values are one misread card too if another corner completes the
-/// rectangle. Such a card is only considered when no other is left.
+/// rectangle, or both others where the vectors are far off. Such a card is only considered when no
+/// other is left.
 ///
 /// Positions are precise and vectors are not, so a card's shape decides, not where the vectors end.
 fn most_complete_card(corners: &[Corner]) -> Option<Vec<usize>> {
@@ -140,7 +141,7 @@ fn most_complete_card(corners: &[Corner]) -> Option<Vec<usize>> {
             let alike = a.card == b.card;
             let center = ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
             let misfit = misfit(a, center).max(misfit(b, center));
-            if misfit > if alike { MAX_MISFIT_COMPLETED } else { MAX_MISFIT } {
+            if misfit > MAX_MISFIT_COMPLETED {
                 continue;
             }
             // Of any value: a corner that lies there cannot be another card's, because
@@ -154,7 +155,8 @@ fn most_complete_card(corners: &[Corner]) -> Option<Vec<usize>> {
                 let fit = |k: &usize| (corners[*k].card == a.card, -off(k));
                 members.extend(side.into_iter().max_by(|k, l| fit(k).partial_cmp(&fit(l)).expect("numbers")));
             }
-            if (misfit > MAX_MISFIT || !alike) && members.len() < 3 {
+            let enough = 2 + usize::from(misfit > MAX_MISFIT) + usize::from(!alike);
+            if members.len() < enough {
                 continue;
             }
             let same = members.iter().filter(|k| corners[**k].card == a.card).count();
@@ -483,6 +485,33 @@ mod tests {
                 assert!(found[0].confidence < 0.8, "without corner {hidden}: {found:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_very_large_card_with_no_two_opposite_corners_alike_is_one_card() {
+        // A real photo. On a card this large the vectors are less than half as long as they should be.
+        let five = merge(vec![
+            reading("5S", 0.48, 305.0, 414.0, 86.0, 136.0),
+            reading("3S", 0.50, 686.0, 399.0, 28.0, 143.0),
+            reading("5S", 0.51, 338.0, 1061.0, -93.0, -151.0),
+            reading("3S", 0.58, 739.0, 1026.0, -78.0, -135.0),
+        ]);
+        assert_eq!(five.len(), 1, "{five:?}");
+        assert!((700.0..780.0).contains(&five[0].size), "{five:?}");
+        assert!(five[0].confidence < 0.6, "the doubt must show: {five:?}");
+    }
+
+    #[test]
+    fn two_cards_side_by_side_with_a_misread_corner_each_stay_two() {
+        // Their four corners form a rectangle too, but a wider one than that of a card.
+        let two = merge(vec![
+            reading("7S", 0.9, 100.0, 100.0, 80.0, 128.0),
+            reading("7C", 0.9, 260.0, 356.0, -80.0, -128.0),
+            reading("4H", 0.9, 320.0, 100.0, 80.0, 128.0),
+            reading("4D", 0.9, 480.0, 356.0, -80.0, -128.0),
+        ]);
+        assert_eq!(two.len(), 2, "{two:?}");
+        assert!(two.iter().all(|d| d.confidence < 0.6 && (290.0..310.0).contains(&d.size)), "{two:?}");
     }
 
     #[test]

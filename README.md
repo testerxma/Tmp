@@ -109,20 +109,21 @@ taken for two cards).
 
 | picture width | wrong card reported as sure | right card, sure | unclear or not seen |
 |---|---|---|---|
-| 480 | 0 of 120 | 106 | 14 |
-| 640 | 0 of 120 | 105 | 15 |
-| 800 | 0 of 120 | 108 | 12 |
-| 1000 | 0 of 120 | 105 | 15 |
+| 480 | 0 of 120 | 110 | 10 |
+| 640 | 0 of 120 | 113 | 7 |
+| 800 | 0 of 120 | 112 | 8 |
+| 1000 | 0 of 120 | 111 | 9 |
 
 - "Sure" is a confidence of 0.9 or more (`sure` in the configuration). No mistake in 120 photos
   does not mean there are none: with 79 new photos, up to about 4 in 100 would still be possible.
-- The surest wrong reading had a confidence of 0.75, well below the limit of 0.9.
-- Every photo that stayed unclear at one of the widths (20 of them) shows a spade. About half are
-  blurred. The network is not sure enough whether the small sign in the corner is a spade or a club.
+- The surest wrong reading had a confidence of 0.67, well below the limit of 0.9.
+- Every photo that stayed unclear at one of the widths (13 of them) shows a spade, whose small sign
+  in the corner can look like a club. Five are clearly shaken, and those are unclear at every width.
+- On one ace the text printed on the card gave a second, doubtful reading at two of the widths.
 - Two photos carry the wrong label in the collection (8♣ called 8♠); this is corrected here.
   In a third one a 4♦ in a pile at the edge is read too, rightly.
 - The rendered video in `tests/data` is read without a mistake, from the file and as a live stream.
-- About 110 ms per frame on 4 cores. While new cards are being read it is slower.
+- About 90 to 100 ms per frame on 4 cores. While new cards are being read it is slower.
 - Not tested yet: a real webcam, and real decks with `A J Q K` (only drawings of them).
 
 ## Training
