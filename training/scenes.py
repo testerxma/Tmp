@@ -195,7 +195,7 @@ def _degrade(rng, img, height):
     k = height / 200
     if rng.random() < .55:
         img = cv2.GaussianBlur(img, (0, 0), float(rng.uniform(.3, 1.6) * max(k, .5)))
-    if rng.random() < .15:
+    if rng.random() < .25:
         n = int(rng.integers(3, max(4, int(9 * k) + 1)))
         ker = np.zeros((n, n), np.float32)
         ker[n // 2] = 1 / n

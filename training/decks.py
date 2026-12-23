@@ -12,6 +12,7 @@ rotated by 180 degrees around the card centre.
 """
 import glob
 import io
+import math
 import os
 import random
 from dataclasses import dataclass
@@ -58,15 +59,63 @@ def _svg(data, w, h):
     return np.array(Image.open(io.BytesIO(png)).convert("RGBA"))
 
 
-_MASKS = {}
+def _stem(rng, top, joint):
+    """The foot of a spade or club: from half width `joint` at height `top`, flaring towards the bottom."""
+    foot, waist, slab = rng.uniform(70, 190), rng.uniform(joint, joint + 25), rng.choice((0, 0, rng.uniform(5, 40)))
+    y = 500 - slab
+    return (f"M{joint} {top}C{waist} {top + (y - top) * .55} {foot * .55} {y - 60} {foot} {y}L{foot} 500L{-foot} 500"
+            f"L{-foot} {y}C{-foot * .55} {y - 60} {-waist} {top + (y - top) * .55} {-joint} {top}Z")
 
 
-def suit_mask(suit, w, h):
-    key = (suit, w, h)
-    if key not in _MASKS:
-        svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="-420 -510 840 1020" preserveAspectRatio="none"><path d="{SUIT_PATH[suit]}"/></svg>'
-        _MASKS[key] = _svg(svg.encode(), w, h)[:, :, 3]
-    return _MASKS[key]
+def random_suit_paths(rng):
+    """Suit shapes of one manufacturer. Clubs differ most: from three fat discs to thin petals on a stalk."""
+    if rng.random() < .25:
+        return SUIT_PATH
+    paths = {}
+    # Club: three discs around a middle, each with a neck that tapers towards it.
+    r, reach = rng.uniform(130, 235), rng.uniform(1.05, 1.75)
+    low, neck, my = math.radians(rng.uniform(92, 118)), rng.uniform(.05, .85), rng.uniform(20, 110)
+    d, lobes = r * reach, ""
+    for turn in (0, low, -low):
+        x, y = d * math.sin(turn), my - d * math.cos(turn)
+        nx, ny = math.cos(turn) * r * neck, math.sin(turn) * r * neck       # across the neck, where it meets the disc
+        lobes += (f"M{x + r} {y}A{r} {r} 0 1 1 {x - r} {y}A{r} {r} 0 1 1 {x + r} {y}Z"
+                  f"M{x + nx} {y + ny}L{x - nx} {y - ny}L{-nx * .15} {my - ny * .15}L{nx * .15} {my + ny * .15}Z")
+    paths["C"] = lobes + _stem(rng, my, rng.uniform(4, 35))
+    # Spade: a leaf with two round shoulders.
+    w, y, chin = rng.uniform(300, 400), rng.uniform(90, 200), rng.uniform(140, 260)
+    drop = rng.uniform(290, 400)
+    side = (f"C{{0}}{rng.uniform(40, 130)} {rng.uniform(-330, -230)} {{0}}{w} {rng.uniform(-160, -60)} {{0}}{w} {y}"
+            f"C{{0}}{w} {drop} {{0}}{rng.uniform(60, 130)} {drop + 15} 0 {chin}")
+    paths["S"] = f"M0 -500{side.format('')}ZM0 -500{side.format('-')}Z" + _stem(rng, chin - 20, rng.uniform(4, 40))
+    # Heart: shoulders, dip and point.
+    w, dip, y = rng.uniform(360, 440), rng.uniform(-360, -230), rng.uniform(-300, -180)
+    side = (f"C{{0}}{rng.uniform(0, 60)} {rng.uniform(-480, -400)} {{0}}{rng.uniform(100, 160)} -500 {{0}}{w / 2} -500"
+            f"C{{0}}{w * .78} -500 {{0}}{w} -400 {{0}}{w} {y}"
+            f"C{{0}}{w} {rng.uniform(0, 90)} {{0}}{rng.uniform(20, 150)} {rng.uniform(260, 400)} 0 500")
+    paths["H"] = f"M0 {dip}{side.format('')}ZM0 {dip}{side.format('-')}Z"
+    # Diamond: straight or hollow sides.
+    w, hollow = rng.uniform(330, 430), rng.uniform(0, .22)
+    q = f"{w * (.5 - hollow)} {500 * (.5 - hollow)}"
+    x, y = q.split()
+    paths["D"] = f"M0 -500Q{x} -{y} {w} 0Q{x} {y} 0 500Q-{x} {y} {-w} 0Q-{x} -{y} 0 -500Z"
+    return paths
+
+
+_SHAPES = {}
+
+
+def suit_mask(suit, w, h, paths=SUIT_PATH):
+    """The shape of a suit, filling w x h."""
+    path = paths[suit]
+    if path not in _SHAPES:
+        # Each part on its own, or parts drawn in opposite directions cut holes into each other.
+        parts = "".join(f'<path d="{part}Z"/>' for part in path.split("Z") if part)
+        svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="-600 -600 1200 1200">{parts}</svg>'
+        big = _svg(svg.encode(), 480, 480)[:, :, 3]
+        ys, xs = np.nonzero(big > 60)
+        _SHAPES[path] = big[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    return cv2.resize(_SHAPES[path], (max(w, 1), max(h, 1)), interpolation=cv2.INTER_AREA)
 
 
 def glyph_mask(text, font_path, w, h):
@@ -140,6 +189,7 @@ def procedural_deck(rng, fonts, court):
     french = rng.random() < .4                          # 1 V D R instead of A J Q K
     four_corners = rng.random() < (.8 if french else .1)
     full_art = rng.random() < (.7 if french else .15)    # court art up to the index, with a big suit beside it
+    shapes = random_suit_paths(rng)
     names = [{"A": "1", "J": "V", "Q": "D", "K": "R"}.get(r, r) if french else r for r in RANKS]
     if rng.random() < .1:
         white *= np.array([rng.uniform(.6, .9), rng.uniform(.85, 1), 1], np.float32)  # yellowed
@@ -159,19 +209,19 @@ def procedural_deck(rng, fonts, court):
                     cv2.rectangle(img, (x, y), (x + w, y + h), color, 1, cv2.LINE_AA)
             else:
                 scale = rng.uniform(1.0, 2.6) if rank == "A" else 1
-                m = suit_mask(suit, int(pip_h * .82 * scale), int(pip_h * scale))
+                m = suit_mask(suit, int(pip_h * .82 * scale), int(pip_h * scale), shapes)
                 for px, py in PIPS[rank]:
                     y = inset + py * (1 - 2 * inset)
                     paint(img, m if py <= .5 else m[::-1], (.5 + (px - .5) * .9) * CARD_W, y * CARD_H, color)
             w10 = int(rw * (rng.uniform(1.15, 1.6) if rank == "10" else 1))
-            rm, sm = glyph_mask(names[r], font, w10, rh), suit_mask(suit, sw, sh)
+            rm, sm = glyph_mask(names[r], font, w10, rh), suit_mask(suit, sw, sh, shapes)
             c = max(cx, w10 / 2 + 3)
             for _ in range(2):
                 if full_art and rank in "JQK":
                     edge, low = c + max(w10, sw) / 2 + 3, top + rh + gap + sh + 3
                     for x in (0, CARD_W - edge) if four_corners else (0,):
                         cv2.rectangle(img, (int(x), 0), (int(x + edge), int(low)), tuple(map(float, white)), -1)
-                    paint(img, suit_mask(suit, int(pip_h * .9), int(pip_h * 1.1)), edge + pip_h * .5, top + pip_h * .6, color)
+                    paint(img, suit_mask(suit, int(pip_h * .9), int(pip_h * 1.1), shapes), edge + pip_h * .5, top + pip_h * .6, color)
                     if frame:
                         cv2.rectangle(img, (x_art, y_art), (CARD_W - x_art, CARD_H - y_art), color, 1, cv2.LINE_AA)
                 for x in (c, CARD_W - c) if four_corners else (c,):
