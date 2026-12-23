@@ -122,20 +122,25 @@ pub fn merge(mut corners: Vec<Corner>) -> Vec<Detection> {
 const MAX_MISFIT: f32 = 0.42;
 const MAX_MISFIT_COMPLETED: f32 = 0.65;
 
+/// How well a card explains the corners: whether two opposite ones are alike, how many have
+/// that value, how many it has in all, and how well the vectors fit.
+type Rank = (bool, usize, usize, f32);
+
 /// The card that explains most corners: two opposite ones with the same value, and on French decks
 /// also those where such a card has its other two. Returns their indices.
 ///
+/// Opposite corners with different values are one misread card too if another corner completes the
+/// rectangle. Such a card is only considered when no other is left.
+///
 /// Positions are precise and vectors are not, so a card's shape decides, not where the vectors end.
 fn most_complete_card(corners: &[Corner]) -> Option<Vec<usize>> {
-    let mut best: Option<((usize, usize, f32), Vec<usize>)> = None;
+    let mut best: Option<(Rank, Vec<usize>)> = None;
     for (i, a) in corners.iter().enumerate() {
         for (j, b) in corners.iter().enumerate().skip(i + 1) {
-            if a.card != b.card {
-                continue;
-            }
+            let alike = a.card == b.card;
             let center = ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
             let misfit = misfit(a, center).max(misfit(b, center));
-            if misfit > MAX_MISFIT_COMPLETED {
+            if misfit > if alike { MAX_MISFIT_COMPLETED } else { MAX_MISFIT } {
                 continue;
             }
             // Of any value: a corner that lies there cannot be another card's, because
@@ -149,11 +154,11 @@ fn most_complete_card(corners: &[Corner]) -> Option<Vec<usize>> {
                 let fit = |k: &usize| (corners[*k].card == a.card, -off(k));
                 members.extend(side.into_iter().max_by(|k, l| fit(k).partial_cmp(&fit(l)).expect("numbers")));
             }
-            if misfit > MAX_MISFIT && members.len() < 3 {
+            if (misfit > MAX_MISFIT || !alike) && members.len() < 3 {
                 continue;
             }
             let same = members.iter().filter(|k| corners[**k].card == a.card).count();
-            let rank = (same, members.len(), -misfit);
+            let rank = (alike, same, members.len(), -misfit);
             if best.as_ref().is_none_or(|(r, _)| rank > *r) {
                 best = Some((rank, members));
             }
@@ -448,6 +453,51 @@ mod tests {
         ]);
         assert_eq!(five.len(), 1, "{five:?}");
         assert_eq!(five[0].card, card("5S"));
+    }
+
+    #[test]
+    fn a_card_with_no_two_opposite_corners_alike_is_one_card_in_doubt() {
+        // Two real photos: the spade was read as a club in the two corners on one side.
+        let seven = [
+            reading("7S", 0.60, 457.0, 279.0, 101.0, 101.0),
+            reading("7C", 0.57, 675.0, 309.0, -139.0, 79.0),
+            reading("7S", 0.73, 426.0, 407.0, 122.0, -67.0),
+            reading("7C", 0.81, 651.0, 446.0, -111.0, -111.0),
+        ];
+        let five = [
+            reading("5S", 0.42, 347.0, 194.0, 89.0, 57.0),
+            reading("5C", 0.61, 540.0, 229.0, -108.0, 44.0),
+            reading("5S", 0.60, 326.0, 310.0, 96.0, -47.0),
+            reading("5C", 0.60, 513.0, 342.0, -69.0, -69.0),
+        ];
+        for (corners, (x, y)) in [(seven, (552.0, 360.0)), (five, (431.0, 269.0))] {
+            let found = merge(corners.to_vec());
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(distance((found[0].x, found[0].y), (x, y)) < 10.0, "{found:?}");
+            assert!(found[0].confidence < 0.6, "the doubt must show: {found:?}");
+            // One of the corners may be covered.
+            for hidden in 0..4 {
+                let visible: Vec<_> = (0..4).filter(|i| *i != hidden).map(|i| corners[i].clone()).collect();
+                let found = merge(visible);
+                assert_eq!(found.len(), 1, "without corner {hidden}: {found:?}");
+                assert!(found[0].confidence < 0.8, "without corner {hidden}: {found:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_half_under_another_one_stays_a_card_of_its_own() {
+        // Two French cards of a hand: of the lower one the two corners on the left are visible.
+        let hand = merge(vec![
+            corner("7C", 140.0, 100.0, 80.0, 128.0),
+            corner("7C", 300.0, 100.0, -80.0, 128.0),
+            corner("7C", 140.0, 356.0, 80.0, -128.0),
+            corner("7C", 300.0, 356.0, -80.0, -128.0),
+            corner("7S", 90.0, 100.0, 80.0, 128.0),
+            corner("7S", 90.0, 356.0, 80.0, -128.0),
+        ]);
+        assert_eq!(hand.len(), 2, "{hand:?}");
+        assert!(hand.iter().all(|d| d.confidence > 0.89), "{hand:?}");
     }
 
     #[test]
