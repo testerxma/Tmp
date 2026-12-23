@@ -112,6 +112,8 @@ def scene(rng, decks, size=320):
     owner = np.zeros((size, size), np.uint8)
     deck = decks[int(rng.integers(len(decks)))]
     height = math.exp(rng.uniform(math.log(80), math.log(520)))
+    if rng.random() < .3:       # as the closer look shows them
+        height = rng.uniform(270, 420)
     tilt = (rng.uniform(.6, 1), rng.uniform(-.8, .8), rng.uniform(-.8, .8))
     table = rng.uniform(0, 2 * math.pi)
     placed = []
