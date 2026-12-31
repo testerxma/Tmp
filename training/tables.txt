@@ -1,7 +1,7 @@
 # Real photos with several cards, from Wikimedia Commons (free licences, see each photo's page there):
 #   photo | cards with a corner in full view | cards that may be read or not, because the corner is partly hidden
-# Labelled by eye. The first group was used to improve the program. The second one was read for the first time when
-# that was done; the faults that showed there have been fixed since.
+# Labelled by eye. The first group was used to improve the program. The second and the third one were each read for the
+# first time after that; the faults that showed there have been fixed since. So none of them is unseen any more.
 Blackjack game 1.JPG | AD QH 4D 2D 6C JC 2D 8D 8H |
 Double down.JPG | 6D 5S 8C |
 During the play.jpg | 4D 10C AH 8H 4C 3S 8S KH | 9D 7C 9H 7H 8D 10D 9S 5C 3H 6C 9C 7D 5D JD KD JH
@@ -41,3 +41,29 @@ Texas Hold 'em Turn.jpg | | KS AC 4C
 8 playing cards.jpg | 8D 8C 8H 8S |
 Ace playing cards.jpg | AD AC AH AS |
 Klondike lost game.jpg | AD 2H 4C KH 10D AC QS 7H AS JC 6H 5S 2S 4S 5H 10H JS 8D 7S 6D 8H QC 9D 8C 5D 3S 2C 6S | KS 2D JD 10S 4H 9C 3H 7D 7C QD 10C 5C 9S 8S 3D KC 4D QH KD 6C 3C 9H JH
+
+10 playing cards.jpg | 10D 10C 10H 10S |
+King playing cards.jpg | KD KC KH KS |
+Full house poker cards 20190408.jpg | 3H 3S 3D 2C 2D |
+Full houses in poker.JPG | AC AD QH QC QS KD KS KH 2H 2C |
+Poker-Straight-Flush-Kreuz.jpg | 10C JC QC KC AC |
+Royal Flush Poker Hand (Hearts) (14720111167).jpg | AH KH QH JH 10H |
+Rummy (game)-card deal.JPG | 8D 8C 8H 7S 8S 9S 10S AD 2D |
+A studio image of a hand of playing cards. MOD 45148377.jpg | AH KH QH JH 10H |
+Blackjack game 2.JPG | AD QH 4D 9D 2D 6C 5C 4C JC 2D 10C 8H JD 8D AC |
+Card Dealing Ergonomics.jpg | |
+Counting the Cards (1237534758).jpg | 3C JC 10C AS 7S QS 5S JD 10D 4D 7D 2H QH AH 4H 5H 7H | KC 6C 9C 8C 4C 2C 5C JS KS 4S 8S 5D 6D 9D KD 3D AD 9H 6H 8H 3H 10H
+Crazy Eights.jpg | 8H 3H 2C | 3H 2S 2C 5S 5C
+Hoyle Joker, Shell Back, Ace Of Spades.jpg | AS |
+Magician's cards (4355077194).jpg | JH 10C 6H | 5H
+Mazzo Bycicle.jpg | |
+Pile of playing cards.jpg | 3S 5C 8S 8D | JD JH QS QC
+Playing Cards (16239920962).jpg | |
+Poker-Texas-Holdem-multiplayer.jpg | KD 6S AD 10C 6D |
+Poker casino card game.jpg | |
+Shithead.jpg | 3C 3H 3D 5S 5C | 7H 7D
+Bid Whist.jpg | 10D 5C 6C 7C AC 3H 5H 6H QH KH AH |
+Cards (3590880897).jpg | 6H 4H 6D 3S 3H 3D 7C | KS 2S 2C 3C
+Dealer Shoe.jpg | |
+Hostel night playing time.jpg | 3C QD | 10H 9D AD JD 5D 3D 8D 6D
+Kings (Trinkspiel).jpg | |

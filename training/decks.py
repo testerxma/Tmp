@@ -120,6 +120,52 @@ def glyph_mask(text, font_path, w, h, weight=0):
     return np.array(im.crop(im.getbbox()).resize((w, h), Image.LANCZOS))
 
 
+def _drawn_glyph(lines):
+    """A mask of these lines, each a list of points in a box of 1 x 1.5 and how wide it is."""
+    k, img = 160, np.zeros((400, 320), np.uint8)
+    for points, width in lines:
+        p = np.array([(80 + x * k, 80 + y * k) for x, y in points])
+        cv2.polylines(img, [np.round(p * 16).astype(np.int32)], False, 255, max(2, int(width * k)), cv2.LINE_AA, 4)
+    x, y, w, h = cv2.boundingRect(img)
+    return img[y:y + h, x:x + w]
+
+
+def _curve(points, n=12):
+    """A smooth line through these points."""
+    p = np.array([points[0], *points, points[-1]], np.float64)
+    t = np.linspace(0, 1, n, endpoint=False)[:, None]
+    parts = [.5 * (2 * b + (c - a) * t + (2 * a - 5 * b + 4 * c - d) * t ** 2 + (3 * b - a - 3 * c + d) * t ** 3)
+             for a, b, c, d in zip(p, p[1:], p[2:], p[3:])]
+    return np.concatenate(parts + [p[-1:]])
+
+
+def card_queen(rng):
+    """The Q on most cards: narrow, with a tail that curls through it. No font has one like it."""
+    u, width = rng.uniform, rng.uniform(.1, .2)
+    a, n = np.linspace(0, 2 * math.pi, 73), u(2, 5)
+    half, low = u(.34, .43), u(1.36, 1.46)
+    body = np.stack([.5 + half * np.sign(np.cos(a)) * np.abs(np.cos(a)) ** (2 / n),
+                     low / 2 + low / 2 * np.sign(np.sin(a)) * np.abs(np.sin(a)) ** (2 / n)], 1)
+    left = [(u(-.06, .06), u(1.08, 1.26)), (u(.1, .2), u(.98, 1.1))] if rng.random() < .6 else [(u(-.06, .1), u(1, 1.14))]
+    tail = left + [(u(.42, .55), u(.98, 1.12)), (u(.68, .8), u(1.2, 1.34)), (u(.88, .98), u(1.4, 1.5))]
+    if rng.random() < .6:
+        tail.append((tail[-1][0] + u(.06, .14), tail[-1][1] - u(-.02, .08)))
+    return _drawn_glyph([(body, width), (_curve(tail), width * u(.55, 1))])
+
+
+def card_three(rng):
+    """A 3 with a flat top."""
+    u, width = rng.uniform, rng.uniform(.1, .2)
+    right, waist = u(.86, .98), (u(.34, .5), u(.5, .66))
+    top = [(right, 0), waist]
+    bowl = _curve([waist, (waist[0] + .3, waist[1] + .05), (1, u(.88, 1)), (u(.84, .92), u(1.28, 1.36)), (.5, 1.48),
+                   (u(.12, .2), u(1.34, 1.42)), (0, u(1.08, 1.24))])
+    lines = [([(0, 0), (right, 0)], width), (top, width * u(.7, 1)), (bowl, width)]
+    if rng.random() < .7:
+        lines.append(([(0, 0), (0, u(.12, .3))], width))
+    return _drawn_glyph(lines)
+
+
 def paint(img, mask, cx, cy, color):
     h, w = mask.shape
     x, y = int(round(cx - w / 2)), int(round(cy - h / 2))
@@ -215,22 +261,17 @@ class Style:
         self.rng, self.court = rng, court                   # `court`: J/Q/K artwork by (rank, suit)
         self.font, self.weight = rng.choice(fonts), rng.choice((0, 0, 0, 0, -1, 2, 4))
         self.four_colors = rng.random() < .12
-        self.jumbo = rng.random() < .2                      # as many decks for poker and blackjack: a very large index
         self.rh = int(math.exp(rng.uniform(math.log(16), math.log(62))))    # rank height: small signs are the hard ones
-        if self.jumbo:
-            self.rh = int(rng.uniform(56, 84))
-        self.rw = int(self.rh * rng.uniform(.42, .85 if rng.random() < .75 else 1.1))   # rank width
-        self.w10 = int(self.rw * rng.uniform(1.15, 1.9))
+        self.rw = int(self.rh * rng.uniform(.45, .85))      # rank width
+        self.w10 = int(self.rw * rng.uniform(1.15, 1.6))
         self.sh = int(self.rh * rng.uniform(.55, 1.0))      # suit height
         self.sw = int(self.sh * rng.uniform(.75, 1.0))
         self.gap = int(rng.uniform(2, 10))
         self.cx = max(self.rw, self.sw) / 2 + rng.uniform(5, 16)
         self.top = rng.uniform(8, 24)
-        self.pip_h = int(rng.uniform(22, 44) if self.jumbo else rng.uniform(25, 62))
+        self.pip_h = int(rng.uniform(25, 62))
         self.pip_w = int(self.pip_h * rng.uniform(.75, 1.0))
         self.column, self.row = rng.uniform(.16, .25), rng.uniform(.23, .38)    # of the outer pips, from the centre
-        if self.jumbo and rng.random() < .8:
-            self.column, self.row = rng.uniform(.1, .18), rng.uniform(.2, .34)
         self.column = max(self.column, self.pip_w * 1.08 / CARD_W)
         self.layouts = {r: rng.choice(o) if rng.random() < .35 else o[0] for r, o in LAYOUTS.items()}
         self.upright = rng.random() < .04                   # even the lower pips
@@ -249,6 +290,11 @@ class Style:
         self.foreign_art = rng.random()                     # from the artwork of the free deck to something else
         self.shapes = random_suit_paths(rng)
         self.names = [dict(zip("AJQK", letters)).get(r, r) for r in RANKS]
+        self.drawn = {}                                     # what is not taken from the font
+        if rng.random() < .55:
+            self.drawn["Q"] = card_queen(rng)
+        if rng.random() < .15:
+            self.drawn["3"] = card_three(rng)
         self.colors = [ink(rng, suit, self.four_colors) for suit in SUITS]
 
     def _suit(self, suit, w, h):
@@ -296,7 +342,7 @@ class Style:
                 h, w = int(CARD_H * rng.uniform(.86, .93)), int(CARD_W * rng.uniform(.80, .90))
             y, x = (CARD_H - h) // 2, (CARD_W - w) // 2
             img[y:y + h, x:x + w] = self._art(suit, w, h)
-            if self.full_art or self.jumbo:                 # room for the index
+            if self.full_art:                               # room for the index
                 edge = max(self.cx, self.w10 / 2 + 3) + max(self.rw, self.sw) / 2 + 3
                 low = self.top + self.rh + self.gap + self.sh + 3
                 for corner in (img, img[::-1, ::-1]) + ((img[:, ::-1], img[::-1]) if self.four_corners else ()):
@@ -336,8 +382,12 @@ class Style:
 
     def add_index(self, img, rank, suit):
         """Prints the index of a card into the corners. Returns where the top left one is: centre and half extents."""
-        w = self.w10 if RANKS[rank] == "10" else self.rw
-        glyph, sign = glyph_mask(self.names[rank], self.font, w, self.rh, self.weight), self._suit(suit, self.sw, self.sh)
+        name, w = self.names[rank], self.w10 if RANKS[rank] == "10" else self.rw
+        if name in self.drawn:
+            glyph = cv2.resize(self.drawn[name], (w, self.rh), interpolation=cv2.INTER_AREA)
+        else:
+            glyph = glyph_mask(name, self.font, w, self.rh, self.weight)
+        sign = self._suit(suit, self.sw, self.sh)
         c, color = max(self.cx, w / 2 + 3), self.colors[suit]
         for x in (c, CARD_W - c) if self.four_corners else (c,):
             paint_twice(img, glyph, x, self.top + self.rh / 2, color)

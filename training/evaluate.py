@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter
 
-SURE = .9
+SURE = .95
 DECK = [r + s for r in "A 2 3 4 5 6 7 8 9 10 J Q K".split() for s in "SHDC"]
 PROGRAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/release/cardeye")
 

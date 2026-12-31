@@ -102,6 +102,14 @@ impl CardEye {
 
 impl From<&Detection> for Sighting {
     fn from(d: &Detection) -> Self {
-        Self { card: d.card, x: d.x, y: d.y, size: d.size, confidence: d.confidence, corners: d.corners.clone() }
+        Self {
+            card: d.card,
+            x: d.x,
+            y: d.y,
+            size: d.size,
+            confidence: d.confidence,
+            proven: d.proven,
+            corners: d.corners.clone(),
+        }
     }
 }

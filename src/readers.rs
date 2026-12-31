@@ -11,7 +11,7 @@ use ort::value::TensorRef;
 use crate::capture::Frame;
 use crate::decode::Detection;
 use crate::reading::Reading;
-use crate::view::View;
+use crate::view::{self, View};
 
 /// Size of the views the networks are given.
 const CARD_VIEW: [usize; 2] = [112, 160];
@@ -88,10 +88,7 @@ fn run(
     let Some(first) = views.first() else {
         return Ok(vec![]);
     };
-    input.resize(views.len() * first.values(), 0.0);
-    for (view, input) in views.iter().zip(input.chunks_exact_mut(first.values())) {
-        view.cut(input, frame, region);
-    }
+    view::cut_all(views, input, frame, region);
     let tensor = TensorRef::from_array_view(([views.len(), 3, first.height, first.width], &input[..]))?;
     let outputs = session.run(ort::inputs![tensor])?;
     let (shape, values) = outputs[0].try_extract_tensor::<f32>()?;

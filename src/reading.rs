@@ -14,8 +14,8 @@ pub struct Reading {
 /// An answer of two readers has to be this likely to each of them, compared with that reader's
 /// own favourite. Otherwise they contradict each other.
 const COMPATIBLE: f32 = 0.3;
-/// How confident a reader has to be to count as sure.
-const SURE: f32 = 0.9;
+/// How confident a reader has to be to count as sure. The tracker asks for as much.
+const SURE: f32 = 0.95;
 
 impl Reading {
     /// Of a reader that has no idea.
@@ -67,6 +67,11 @@ impl Reading {
     /// Whether this reading of the index is sure, and still is after what the pips say.
     pub fn is_confirmed_by(&self, pips: &Self) -> bool {
         self.confidence() >= SURE && self.and(pips).confidence() >= SURE
+    }
+
+    /// Whether the pips, for themselves, show the same value for certain. Hardly ever are both wrong in the same way.
+    pub fn is_proven_by(&self, pips: &Self) -> bool {
+        self.card() == pips.card() && self.confidence().min(pips.confidence()) >= SURE
     }
 
     /// This reading, unless another one of the same print contradicts it. That one cannot make it any surer:
@@ -181,18 +186,18 @@ mod tests {
 
     #[test]
     fn a_sure_index_stands_unless_the_pips_object() {
-        let index = reading("7S", 0.95);
-        assert!(index.is_confirmed_by(&reading("7S", 0.95)));
-        assert!(!index.is_confirmed_by(&reading("8S", 0.95)) && !index.is_confirmed_by(&reading("7C", 0.95)));
+        let index = reading("7S", 0.97);
+        assert!(index.is_confirmed_by(&reading("7S", 0.97)));
+        assert!(!index.is_confirmed_by(&reading("8S", 0.97)) && !index.is_confirmed_by(&reading("7C", 0.97)));
         assert!(index.is_confirmed_by(&Reading::UNKNOWN), "nothing can be seen of the pips");
         assert!(!reading("7S", 0.7).is_confirmed_by(&Reading::UNKNOWN));
         let some_court = |suit: &str| Reading {
             ranks: std::array::from_fn(|r| if r > 9 { 1.0 / 3.0 } else { 0.0 }),
             ..reading(suit, 1.0)
         };
-        assert!(reading("JH", 0.95).is_confirmed_by(&some_court("JH")), "the pips cannot tell which court it is");
-        assert!(!reading("JH", 0.95).is_confirmed_by(&some_court("JS")));
-        assert!(!reading("10H", 0.95).is_confirmed_by(&some_court("JH")));
+        assert!(reading("JH", 0.97).is_confirmed_by(&some_court("JH")), "the pips cannot tell which court it is");
+        assert!(!reading("JH", 0.97).is_confirmed_by(&some_court("JS")));
+        assert!(!reading("10H", 0.97).is_confirmed_by(&some_court("JH")));
     }
 
     #[test]
@@ -219,6 +224,14 @@ mod tests {
         assert!((checked.confidence() - 0.6).abs() < 0.01, "not surer than before: {}", checked.confidence());
         assert!(reading("8H", 0.99).checked_by(&reading("QH", 0.99)).confidence() < 0.6, "the other one objects");
         assert_eq!(reading("8H", 0.99).checked_by(&Reading::UNKNOWN), reading("8H", 0.99));
+    }
+
+    #[test]
+    fn two_prints_that_show_the_same_prove_it() {
+        assert!(reading("7S", 0.97).is_proven_by(&reading("7S", 0.97)));
+        assert!(!reading("7S", 0.97).is_proven_by(&reading("7S", 0.7)));
+        assert!(!reading("7S", 0.97).is_proven_by(&reading("8S", 0.97)));
+        assert!(!reading("7S", 0.97).is_proven_by(&Reading::UNKNOWN), "nothing can be seen of the pips");
     }
 
     #[test]

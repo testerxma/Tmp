@@ -104,7 +104,7 @@ capture.rs         detector.rs           decode.rs         readers.rs          t
   falling behind, and is reopened when it drops.
 - **detector**: a small network finds the printed corners, because in a hand of
   overlapping cards the corner is often all there is to see. Each corner also points
-  at the centre of its card. Large pictures are searched at a smaller size.
+  at the centre of its card. Large pictures are searched at a smaller size, and large cards at half that size.
 - **decode**: corners that form the rectangle of a card are one card, so two identical
   cards side by side stay two.
 - **readers**: now that it is known how the card lies, two more networks read it in the full picture.
@@ -115,29 +115,37 @@ capture.rs         detector.rs           decode.rs         readers.rs          t
   small blurred sign is a spade or a club. If they contradict each other the card is unclear.
 - **closer**: if the two are not sure, the place is searched again: cut out, enlarged, and from four sides.
 - **tracker**: weighs the readings of many frames, and decides what is a new card, a
-  moved one, a misread, or unclear.
+  moved one, a misread, or unclear. A shaking or bumped camera moves all cards alike, and adds none.
 
 ## Status
 
-Measured on real photos of decks the networks were never trained on. "Sure" is a confidence of 0.9 or
-more (`sure` in the configuration); everything below is reported as unclear.
+Measured on real photos. The networks were trained on drawn cards only. "Sure" is a confidence of 0.95 or more
+(`sure` in the configuration); only those cards are reported as `card_added`.
 
-| photos | cards | right and sure | wrong but sure |
+| | cards | right and sure | wrong but sure |
 |---|---|---|---|
-| one card each, French deck, by phone | 120 | 120 | 0 |
-| several cards: blackjack, poker, patience, first group | 127 | 126 | 0 |
-| the same, second group, when it was read for the first time | 179 | 152 | 1 |
-| the same, second group, after the faults that showed there were fixed | 179 | 158 | 0 |
+| one card per photo, French deck, by phone | 120 | 120 (100%) | 0 |
+| hands and tables, 52 photos read for the first time | 299 | 256 (86%) | 2 (0.7%) |
+| hands and tables, all 63 photos, this version | 399 | 358 (90%) | 1 (0.3%) |
+| the same 63 photos as a shaken, noisy video | 399 | 337 (84%) | 0 |
 
-- The photos with several cards come from
-  [Wikimedia Commons](https://commons.wikimedia.org/wiki/Category:Blackjack); `training/tables.txt` lists
-  them. They were labelled by eye. The first group was used to improve the program. Only the row "for the
-  first time" shows what to expect from a deck and a camera nobody has tried yet.
-- No mistake in some hundred cards does not mean there are none. That is why unclear cards are reported.
-- Hard to read: large letters of poker decks when the cards are very close to the camera, letters printed as a
-  thin outline, German `B` and Austrian decks, corners that are partly covered.
+- **What to expect** from a deck and a camera nobody has tried yet is the second row. After that the faults that
+  showed there were fixed, so the other rows are a little too good. It is not 100%, and it cannot be promised.
+- In the video 62 cards were not counted. 40 of them were reported as `card_unclear` with the right guess, the
+  other 22 with a wrong guess or not at all. Most of them are partly covered, blurred or larger than the picture.
+- By size, on the French deck: every card that is at least 70 pixels tall in the picture is read, with 55 to 70 pixels
+  94%, with 40 to 55 pixels 69%. None of these was wrong. (`evaluate.py` counts one mistake there, a `4D` that is
+  really lying at the edge of a photo of the `9S`.)
+- Hard to read: spades and clubs whose sign in the corner is smaller than about 10 pixels, German decks with `B`
+  for the jack, letters printed as a thin outline, cards that do not fit into the picture.
 - The rendered video in `tests/data` is read without a mistake, from the file and as a live stream.
-- Not tested yet: a real webcam.
+- About 100 ms per frame on 4 cores, up to 600 ms with 52 cards on the table. A live source skips what it cannot manage.
+- Not tested yet: a real webcam. `cardeye deck` tells how well yours does.
+
+The photos with several cards are from Wikimedia Commons (for example
+[Blackjack](https://commons.wikimedia.org/wiki/Category:Blackjack) and
+[Poker hands](https://commons.wikimedia.org/wiki/Category:Poker_hands)) and were labelled by eye.
+`training/tables.txt` lists them, and `training/evaluate.py` repeats the measurement.
 
 ## Training
 
@@ -161,8 +169,9 @@ python export.py pips run/pips.pt ../models/pips.onnx
 ```
 
 If your own deck is read badly, that is the place to fix it: add its font to
-`fonts/`, or its style to `Style` in `decks.py`, and train again with
-`--resume run/model.pt`.
+`fonts/`, or its style to `Style` in `decks.py` (as was done for the `Q` of most decks, which no font has), and
+train on with `--resume run/model.pt`. `export.py` can average the networks from before and after, which is how
+`cards.onnx` was made. Then measure on real photos: a network that is better on drawn cards can be worse on them.
 
 ## Tests
 

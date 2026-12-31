@@ -5,10 +5,11 @@ use ort::session::Session;
 use ort::value::TensorRef;
 
 use crate::capture::Frame;
-use crate::closer::{self, Memory, SIDE};
+use crate::closer::{self, Memory, SAME_CORNER, SIDE};
 use crate::decode::{self, CHANNELS, Corner, Detection, PADDING};
 use crate::readers::{Prints, Readers};
 use crate::reading::Reading;
+use crate::view;
 
 /// Trained by the scripts in `training/`, and built into the program.
 const CORNERS: &[u8] = include_bytes!("../models/cards.onnx");
@@ -22,8 +23,6 @@ const MIN_READABLE: f32 = 0.2;
 const QUITE_LARGE: f32 = 240.0;
 /// Not even their value does if they are this large.
 const LARGE: f32 = 400.0;
-/// Two views show the same corner if it is this close, in card sizes.
-const SAME_CORNER: f32 = 0.1;
 
 /// What the readers said about the cards in one picture. Corners are known by their place.
 #[derive(Default)]
@@ -149,23 +148,18 @@ impl Detector {
                 memory.add(card.clone(), frame.time, is_card);
                 again.extend(found);
             }
-            // What was found again replaces what was found before.
-            corners.retain(|c| {
-                let at = (c.x, c.y);
-                let of = cards.iter().find(|d| d.corners.contains(&at));
-                of.is_some_and(|d| !chosen.contains(d)) || !chosen.iter().any(|d| closer::covers(d, at))
-            });
-            corners.extend(again);
+            corners = closer::replace(corners, &cards, &chosen, again);
             cards = decode::merge(read.better(&corners));
             looked_at.extend(chosen);
         }
         for card in &mut cards {
             if let Some(pips) = read.pips_of(card) {
-                *card = card.clone().read_as(card.reading.and(&pips));
+                let proven = card.reading.is_proven_by(&pips);
+                *card = Detection { proven, ..card.clone().read_as(card.reading.and(&pips)) };
             }
         }
-        cards.retain(|d| d.confidence >= MIN_READABLE);
-        Ok(cards)
+        let is_card = |d: &&Detection| d.confidence >= MIN_READABLE && !cards.iter().any(|c| d.is_artwork_of(c));
+        Ok(cards.iter().filter(is_card).cloned().collect())
     }
 
     /// The corners in a picture `shrink` times smaller, in the pixels of that picture.
@@ -179,13 +173,7 @@ impl Detector {
     fn look_closer(&mut self, frame: &Frame, area: &Area, card: &Detection, angles: &[f32]) -> Result<Vec<Corner>> {
         let region = [area.x, area.y, area.width, area.height];
         let views: Vec<_> = angles.iter().map(|angle| closer::view(card, *angle)).collect();
-        let size = views[0].values();
-        self.input.resize(views.len() * size, 0.0);
-        std::thread::scope(|threads| {
-            for (view, input) in views.iter().zip(self.input.chunks_exact_mut(size)) {
-                threads.spawn(move || view.cut(input, frame, region));
-            }
-        });
+        view::cut_all(&views, &mut self.input, frame, region);
         let found = self.corners(views.len(), SIDE, SIDE)?.into_iter().zip(&views).map(|(corners, view)| {
             let corners = corners.into_iter().map(|c| closer::corner_to_frame(view, c));
             corners.filter(|c| closer::covers(card, (c.x, c.y))).collect()

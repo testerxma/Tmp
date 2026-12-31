@@ -18,6 +18,8 @@ pub struct Sighting {
     pub y: f32,
     pub size: f32,
     pub confidence: f32,
+    /// Whether two different prints, the index and the pips, both show this value.
+    pub proven: bool,
     /// Where its printed corners were read.
     pub corners: Vec<(f32, f32)>,
 }
@@ -52,7 +54,7 @@ impl Default for TrackerConfig {
             remove_secs: 2.0,
             return_secs: 60.0,
             clear_secs: 4.0,
-            sure: 0.9,
+            sure: 0.95,
             unclear_secs: 1.5,
             max_move: 2.0,
         }
@@ -103,7 +105,7 @@ const SAME_CORNER: f32 = 0.06;
 /// The same with a shaking camera, for two readings that are never visible together.
 const NEAR_SPOT: f32 = 0.2;
 const NEAR_CORNER: f32 = 0.12;
-/// A card replacing another at the same spot must last this many times longer to be believed.
+/// A card replacing a similar one at the same spot must last this many times longer to be believed.
 const REPLACE_FACTOR: f64 = 2.5;
 /// Of two readings that take turns at one spot, the believed one must be this much stronger.
 const DOMINANCE: f32 = 4.0;
@@ -112,11 +114,15 @@ const NEWEST: f32 = 0.1;
 /// Movement (in card sizes) that is worth reporting, and movement that counts as lying still.
 const MOVED: f32 = 0.25;
 const STILL: f32 = 0.05;
-/// A card that moves more than this between two frames is too blurred to be believed.
-const BLURRED: f32 = 0.08;
+/// A card that moves more than this between two frames is too blurred to be believed. More than the others, that is:
+/// if all of them move alike it is the camera that shakes.
+const BLURRED: f32 = 0.15;
 /// Farther than this no card slides from one frame to the next. The same value seen there is another card or a
 /// misread, unless it stays there and the old place stays empty.
 const STEP: f32 = 0.35;
+
+/// A known card is read thoroughly once in so many frames.
+const CHECK_AGAIN: u64 = 8;
 
 /// One reading followed over time. A misread makes a second track at the same spot.
 struct Track {
@@ -131,6 +137,8 @@ struct Track {
     moving_at: f64,
     hits: u32,
     frames: u32,
+    /// In how many of them two different prints showed this value.
+    proofs: u32,
     /// Like the average confidence, but frames without a reading count as zero.
     strength: f32,
     /// In how many frames each other reading around here (by its key) was visible as well: two real cards.
@@ -152,6 +160,7 @@ impl Track {
             moving_at: f64::NEG_INFINITY,
             hits: 1,
             frames: 0,
+            proofs: s.proven as u32,
             strength: 0.0,
             beside: HashMap::new(),
             reported: ((s.x, s.y), s.corners.clone()),
@@ -159,16 +168,20 @@ impl Track {
         }
     }
 
-    /// Takes in a new reading of this card, which has moved by `moved` card sizes.
-    fn read_again(&mut self, time: f64, s: &Sighting, moved: f32) {
-        if !self.partly_covered(s) {
+    /// Takes in a new reading of this card. `blurred` if it was moving too fast.
+    fn read_again(&mut self, time: f64, s: &Sighting, blurred: bool) {
+        if let Some((dx, dy)) = self.shift(s) {
+            self.state = Tracked { x: self.state.x + dx, y: self.state.y + dy, ..self.state };
+            self.corners.iter_mut().for_each(|c| *c = (c.0 + dx, c.1 + dy));
+        } else {
             self.state = Tracked { x: s.x, y: s.y, size: s.size, ..self.state };
             self.corners = s.corners.clone();
         }
         self.last_seen = time;
         self.hits += 1;
+        self.proofs += s.proven as u32;
         self.state.confidence += (s.confidence - self.state.confidence) * NEWEST.max(1.0 / self.hits as f32);
-        if !self.confirmed && moved > BLURRED {
+        if !self.confirmed && blurred {
             // Start over: only what is read from a card at rest counts.
             (self.first_seen, self.hits, self.frames) = (time, 1, 0);
             self.beside.clear();
@@ -179,16 +192,31 @@ impl Track {
         (self.state.x - x).hypot(self.state.y - y) / self.state.size.max(1.0)
     }
 
-    /// How far this card must have moved to give the reading `s`.
+    /// How far this card must have moved to give the reading `s`, in card sizes.
     fn moved_to(&self, s: &Sighting) -> f32 {
-        if self.partly_covered(s) { 0.0 } else { self.distance_to((s.x, s.y), &s.corners) }
+        let (dx, dy) = self.movement(s);
+        dx.hypot(dy) / self.state.size.max(1.0)
     }
 
-    /// From a place given by a centre and corners. If there is only one corner the centre is a guess,
+    /// The same in pixels to the right and down.
+    fn movement(&self, s: &Sighting) -> (f32, f32) {
+        self.shift(s).unwrap_or_else(|| self.way_to((s.x, s.y), &s.corners))
+    }
+
+    /// How far it is to a place given by a centre and corners. If there is only one corner the centre is a guess,
     /// but the corner is exact.
-    fn distance_to(&self, (x, y): (f32, f32), corners: &[(f32, f32)]) -> f32 {
+    fn way_to(&self, (x, y): (f32, f32), corners: &[(f32, f32)]) -> (f32, f32) {
+        let length = |way: &(f32, f32)| way.0.hypot(way.1);
+        let from_center = (x - self.state.x, y - self.state.y);
+        let from_corners = self.corners.iter().flat_map(|a| corners.iter().map(move |b| (b.0 - a.0, b.1 - a.1)));
         let guessed = corners.len() < 2 || self.corners.len() < 2;
-        if guessed { self.corner_distance(corners).min(self.distance(x, y)) } else { self.distance(x, y) }
+        let ways = from_corners.filter(|_| guessed).chain([from_center]);
+        ways.min_by(|a, b| length(a).total_cmp(&length(b))).unwrap_or(from_center)
+    }
+
+    fn distance_to_reported(&self) -> f32 {
+        let (dx, dy) = self.way_to(self.reported.0, &self.reported.1);
+        dx.hypot(dy) / self.state.size.max(1.0)
     }
 
     /// Whether `s` is about as large as this card. If not, it is made up of corners of several cards.
@@ -206,13 +234,23 @@ impl Track {
         pairs.fold(f32::INFINITY, f32::min) / self.state.size.max(1.0)
     }
 
-    fn has_corner(&self, corner: (f32, f32)) -> bool {
-        self.corner_distance(&[corner]) < SAME_CORNER
-    }
-
-    /// True if part of the known corners is all that is visible: the card lies where it was.
-    fn partly_covered(&self, s: &Sighting) -> bool {
-        s.corners.len() < self.corners.len() && s.corners.iter().all(|c| self.has_corner(*c))
+    /// If `s` shows only some of the known corners, how far these have shifted, in pixels. The camera is shaking a
+    /// little, and the rest of the card is covered.
+    fn shift(&self, s: &Sighting) -> Option<(f32, f32)> {
+        if s.corners.len() >= self.corners.len() {
+            return None;
+        }
+        let mut shift = (0.0, 0.0);
+        for c in &s.corners {
+            let gap = |known: &(f32, f32)| (c.0 - known.0).hypot(c.1 - known.1);
+            let known = self.corners.iter().min_by(|a, b| gap(a).total_cmp(&gap(b)))?;
+            if gap(known) >= NEAR_CORNER * self.state.size {
+                return None;
+            }
+            let n = s.corners.len() as f32;
+            shift = (shift.0 + (c.0 - known.0) / n, shift.1 + (c.1 - known.1) / n);
+        }
+        Some(shift)
     }
 
     fn shares_corner(&self, other: &Track) -> bool {
@@ -221,6 +259,13 @@ impl Track {
 
     fn is_near(&self, other: &Track) -> bool {
         self.distance(other.state.x, other.state.y) < NEAR_SPOT || self.corner_distance(&other.corners) < NEAR_CORNER
+    }
+
+    /// Whether one of the two values may be a misread of the other. Not if neither the rank nor the suit is the
+    /// same, or if both values are proven.
+    fn looks_like(&self, other: &Track) -> bool {
+        let (a, b) = (self.state.card, other.state.card);
+        (a.rank() == b.rank() || a.suit() == b.suit()) && (self.proofs < 2 || other.proofs < 2)
     }
 
     /// Whether both were visible at once in several frames.
@@ -238,6 +283,19 @@ impl Track {
     }
 }
 
+/// What most of these movements have in common: that of the camera. Too few cards tell nothing about it.
+fn common(movements: Vec<(f32, f32)>) -> (f32, f32) {
+    if movements.len() < 3 {
+        return (0.0, 0.0);
+    }
+    let median = |part: fn(&(f32, f32)) -> f32| {
+        let mut parts: Vec<f32> = movements.iter().map(part).collect();
+        parts.sort_by(f32::total_cmp);
+        parts[parts.len() / 2]
+    };
+    (median(|m| m.0), median(|m| m.1))
+}
+
 pub struct Tracker {
     config: TrackerConfig,
     tracks: Vec<Track>,
@@ -246,16 +304,29 @@ pub struct Tracker {
     last_card_seen: f64,
     next_id: u64,
     next_key: u64,
+    /// Time of the last frame, and how many there were.
+    now: f64,
+    updates: u64,
 }
 
 impl Tracker {
     pub fn new(config: TrackerConfig) -> Self {
-        Self { config, tracks: vec![], covered: vec![], last_card_seen: f64::NEG_INFINITY, next_id: 1, next_key: 0 }
+        Self {
+            config,
+            tracks: vec![],
+            covered: vec![],
+            last_card_seen: f64::NEG_INFINITY,
+            next_id: 1,
+            next_key: 0,
+            now: f64::NEG_INFINITY,
+            updates: 0,
+        }
     }
 
     /// Feeds the cards read in the frame at `time` and returns what changed.
     pub fn update(&mut self, time: f64, seen: &[Sighting]) -> Vec<(Change, Tracked)> {
         let mut events = vec![];
+        (self.now, self.updates) = (time, self.updates + 1);
         self.match_sightings(time, seen, &mut events);
         self.weigh(time);
         self.confirm(time, &mut events);
@@ -270,13 +341,22 @@ impl Tracker {
         out
     }
 
-    /// Whether `s` is only one more reading of a card that has been reported, at the place where it lies.
+    /// Whether `s` is only one more reading of a card that has been reported, at the place where it lies, and
+    /// a rough reading will do. Every few frames it will not: a similar card may have taken that place.
     pub fn knows(&self, s: &Sighting) -> bool {
-        self.tracks.iter().any(|t| t.confirmed && t.state.card == s.card && t.moved_to(s) < MOVED)
+        let known = |t: &&Track| t.confirmed && t.state.card == s.card && t.moved_to(s) < MOVED;
+        self.tracks.iter().find(known).is_some_and(|t| {
+            let was_hidden = t.last_seen < self.now;
+            let doubted = self.tracks.iter().any(|o| !o.confirmed && t.is_near(o));
+            !was_hidden && !doubted && !(self.updates + t.key).is_multiple_of(CHECK_AGAIN)
+        })
     }
 
     /// Pairs each sighting with the nearest track of the same card, or starts a new track.
     fn match_sightings(&mut self, time: f64, seen: &[Sighting], events: &mut Vec<(Change, Tracked)>) {
+        // A corner of a known card, but with a wrong idea of where the centre is.
+        let known_corner = |s: &Sighting| self.tracks.iter().any(|t| t.state.card == s.card && t.shift(s).is_some());
+        let known_corners: Vec<bool> = seen.iter().map(known_corner).collect();
         let mut pairs = vec![];
         let step = STEP.min(self.config.max_move);
         for (i, t) in self.tracks.iter().enumerate() {
@@ -290,14 +370,20 @@ impl Tracker {
         pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut taken = vec![false; seen.len()];
         let mut matched = vec![false; self.tracks.len()];
-        for (moved, i, j) in pairs {
-            if taken[j] || matched[i] {
-                continue;
+        pairs.retain(|(_, i, j)| {
+            let free = !taken[*j] && !matched[*i];
+            if free {
+                (taken[*j], matched[*i]) = (true, true);
             }
-            (taken[j], matched[i]) = (true, true);
+            free
+        });
+        let camera = common(pairs.iter().map(|(_, i, j)| self.tracks[*i].movement(&seen[*j])).collect());
+        for (moved, i, j) in pairs {
             let t = &mut self.tracks[i];
-            t.read_again(time, &seen[j], moved);
-            if t.confirmed && moved < STILL && t.distance_to(t.reported.0, &t.reported.1) > MOVED {
+            let (dx, dy) = t.movement(&seen[j]);
+            let blurred = (dx - camera.0).hypot(dy - camera.1) > BLURRED * t.state.size;
+            t.read_again(time, &seen[j], blurred);
+            if t.confirmed && moved < STILL && t.distance_to_reported() > MOVED {
                 t.report_place();
                 events.push((Change::CardMoved, t.state));
             }
@@ -307,7 +393,7 @@ impl Tracker {
             a.card == b.card && (a.x - b.x).hypot(a.y - b.y) < SAME_PLACE * a.size.max(b.size)
         };
         let is_better = |j: usize, i: usize| (seen[j].corners.len(), i) > (seen[i].corners.len(), j);
-        for (i, s) in seen.iter().enumerate().filter(|(i, _)| !taken[*i]) {
+        for (i, s) in seen.iter().enumerate().filter(|(i, _)| !taken[*i] && !known_corners[*i]) {
             if !(0..seen.len()).any(|j| j != i && twins(&seen[j], s) && (taken[j] || is_better(j, i))) {
                 self.next_key += 1;
                 self.tracks.push(Track::new(self.next_key, time, s));
@@ -348,11 +434,12 @@ impl Tracker {
             let steady = t.hits >= self.config.confirm_hits && t.hits as f32 >= MIN_HIT_RATE * t.frames as f32;
             let dominant =
                 rivals.iter().filter(|o| !(covers && o.confirmed)).all(|o| t.strength >= DOMINANCE * o.strength);
-            let needed = self.config.confirm_secs * if below.is_some() { REPLACE_FACTOR } else { 1.0 };
+            let alike = below.filter(|b| t.looks_like(b));
+            let needed = self.config.confirm_secs * if alike.is_some() { REPLACE_FACTOR } else { 1.0 };
             if steady && dominant && t.state.confidence >= self.config.sure && age >= needed {
                 // Seen less often than the new value, the old one was the misread. Unless this card came here
                 // from another place.
-                let corrected = below.filter(|b| b.hits <= t.hits && self.came_from(t).is_none()).map(|b| b.state);
+                let corrected = alike.filter(|b| b.hits <= t.hits && self.came_from(t).is_none()).map(|b| b.state);
                 self.believe(i, corrected, events);
                 continue;
             }
@@ -486,7 +573,7 @@ mod tests {
 
     fn at(card: &str, x: f32, y: f32) -> Sighting {
         let corners = vec![(x - 30.0, y - 40.0), (x + 30.0, y + 40.0)];
-        Sighting { card: card.parse().unwrap(), x, y, size: SIZE, confidence: 0.98, corners }
+        Sighting { card: card.parse().unwrap(), x, y, size: SIZE, confidence: 0.98, proven: false, corners }
     }
 
     /// Only the corner at `corner` is readable, and the centre is a rough estimate.
@@ -693,6 +780,124 @@ mod tests {
     }
 
     #[test]
+    fn a_similar_card_in_the_place_of_a_known_one_is_noticed() {
+        // At first glance the new card looks like the old one. Only a thorough reading tells them apart.
+        let (glance, thorough) = (at("5S", 200.0, 200.0), at("5C", 200.0, 200.0));
+        let mut t = Table::new();
+        assert_eq!(t.show(2.0, std::slice::from_ref(&glance)), ["added 5S #1"]);
+        let mut events = vec![];
+        for _ in 0..30 {
+            let known = t.tracker.knows(&glance);
+            events.extend(t.show(0.1, std::slice::from_ref(if known { &glance } else { &thorough })));
+        }
+        assert_eq!(events, ["added 5C #2", "removed 5S #1"]);
+    }
+
+    #[test]
+    fn known_cards_are_seldom_read_thoroughly() {
+        let card = at("5S", 200.0, 200.0);
+        let mut t = Table::new();
+        t.show(1.0, std::slice::from_ref(&card));
+        let thorough = (0..100).filter(|_| {
+            t.show(0.1, std::slice::from_ref(&card));
+            !t.tracker.knows(&card)
+        });
+        let times = thorough.count();
+        assert!((5..=25).contains(&times), "{times} of 100 frames");
+        // It was out of sight for a moment: who knows what lies there now.
+        t.show(0.1, &[]);
+        assert!(!t.tracker.knows(&card));
+    }
+
+    #[test]
+    fn a_corner_found_by_itself_is_not_another_card() {
+        // Real readings of one card with a shaking camera. In two of the frames its second corner points to a
+        // wrong centre, so that it looks like another card.
+        type Reading = ((f32, f32), f32, &'static [(f32, f32)]);
+        let frames: [&[Reading]; 14] = [
+            &[((835.0, 80.0), 124.0, &[(799.0, 29.0), (870.0, 130.0)])],
+            &[((841.0, 80.0), 124.0, &[(805.0, 29.0), (877.0, 131.0)])],
+            &[((839.0, 73.0), 125.0, &[(803.0, 22.0), (875.0, 125.0)])],
+            &[((868.0, 77.0), 139.0, &[(797.0, 32.0), (868.0, 133.0)])],
+            &[((851.0, 64.0), 126.0, &[(801.0, 26.0)])],
+            &[((850.0, 71.0), 129.0, &[(805.0, 25.0)])],
+            &[((838.0, 77.0), 125.0, &[(803.0, 25.0), (874.0, 128.0)])],
+            &[((856.0, 80.0), 141.0, &[(805.0, 32.0)]), ((903.0, 79.0), 123.0, &[(876.0, 134.0)])],
+            &[((835.0, 74.0), 125.0, &[(799.0, 22.0), (870.0, 125.0)])],
+            &[((835.0, 79.0), 124.0, &[(799.0, 28.0), (870.0, 130.0)])],
+            &[((840.0, 80.0), 125.0, &[(804.0, 29.0), (877.0, 131.0)])],
+            &[((838.0, 73.0), 125.0, &[(802.0, 22.0), (875.0, 124.0)])],
+            &[((833.0, 82.0), 124.0, &[(797.0, 32.0), (869.0, 133.0)])],
+            &[((836.0, 77.0), 125.0, &[(801.0, 26.0), (872.0, 128.0)])],
+        ];
+        let mut t = Table::new();
+        let mut events = vec![];
+        for readings in frames.iter().chain(&frames[7..]).chain(&frames[7..]) {
+            let seen = readings.iter().map(|((x, y), size, corners)| Sighting {
+                size: *size,
+                corners: corners.to_vec(),
+                ..at("10S", *x, *y)
+            });
+            events.extend(t.show(0.1, &seen.collect::<Vec<_>>()));
+        }
+        assert_eq!(events, ["added 10S #1"]);
+    }
+
+    #[test]
+    fn a_shaking_camera_does_not_keep_cards_from_being_added() {
+        // Held by hand: from frame to frame everything jumps, by up to a quarter of a card.
+        let mut t = Table::new();
+        let mut events = vec![];
+        for (dx, dy) in [(0.0, 0.0), (20.0, 5.0), (3.0, -10.0), (-18.0, 4.0), (5.0, 12.0), (-9.0, -9.0), (12.0, 3.0)] {
+            let seen = [("7S", 200.0), ("KD", 400.0), ("3H", 600.0)].map(|(card, x)| at(card, x + dx, 200.0 + dy));
+            events.extend(t.show(0.1, &seen));
+        }
+        events.sort();
+        assert_eq!(events, ["added 3H #3", "added 7S #1", "added KD #2"]);
+    }
+
+    #[test]
+    fn a_slightly_shaking_camera_does_not_keep_a_single_card_from_being_added() {
+        let mut t = Table::new();
+        let mut events = vec![];
+        for x in [200.0, 211.0, 199.0, 209.0, 198.0, 210.0, 200.0] {
+            events.extend(t.show(0.1, &[at("7S", x, 200.0)]));
+        }
+        assert_eq!(events, ["added 7S #1"]);
+    }
+
+    #[test]
+    fn a_card_dealt_onto_the_table_waits_until_it_rests_even_beside_others() {
+        let mut t = Table::new();
+        let others = [at("KD", 400.0, 200.0), at("3H", 600.0, 200.0)];
+        t.show(1.0, &others);
+        for i in 0..10 {
+            let mut seen = others.to_vec();
+            seen.push(at("7C", 200.0, 600.0 - 25.0 * i as f32));
+            assert!(t.show(0.1, &seen).is_empty(), "blurred cards are misread");
+        }
+    }
+
+    #[test]
+    fn an_identical_card_laid_close_to_a_known_one_is_added() {
+        let mut t = Table::new();
+        t.show(1.0, &[at("7S", 200.0, 200.0)]);
+        assert_eq!(t.show(1.0, &[at("7S", 200.0, 200.0), at("7S", 230.0, 200.0)]), ["added 7S #2"]);
+    }
+
+    #[test]
+    fn cards_turned_over_onto_one_pile_twice_a_second_are_all_counted() {
+        let mut t = Table::new();
+        let mut events = vec![];
+        for (i, card) in ["7S", "KD", "3H", "3C", "10D", "AS"].iter().enumerate() {
+            let x = 200.0 + [0.0, 4.0, -3.0][i % 3];
+            events.extend(t.show(0.5, &[Sighting { proven: *card != "KD", ..at(card, x, 200.0) }]));
+        }
+        events.retain(|e| !e.starts_with("removed")); // covered for too long
+        assert_eq!(events, ["added 7S #1", "added KD #2", "added 3H #3", "added 3C #4", "added 10D #5", "added AS #6"]);
+    }
+
+    #[test]
     fn detector_jitter_is_not_movement() {
         let mut t = Table::new();
         t.show(1.0, &[at("7S", 200.0, 200.0)]);
@@ -878,7 +1083,7 @@ mod tests {
         let mut t = Table::new();
         t.show(1.0, &[at("7S", 200.0, 200.0)]);
         assert!(t.show(5.0, &[one_corner("7S", (171.0, 160.0), 165.0, 175.0)]).is_empty());
-        assert_eq!(t.tracker.cards()[0].x, 200.0, "the better known position is kept");
+        assert_eq!(t.tracker.cards()[0].x, 201.0, "the better known centre is kept, and follows the corner");
     }
 
     #[test]

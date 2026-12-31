@@ -59,6 +59,21 @@ impl View {
     }
 }
 
+/// Cuts out all `views`, which are of the same size, one after the other, on all cores.
+pub fn cut_all(views: &[View], input: &mut Vec<f32>, frame: &Frame, region: [usize; 4]) {
+    let size = views.first().map_or(0, View::values);
+    input.resize(views.len() * size, 0.0);
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let share = views.len().div_ceil(cores).max(1);
+    std::thread::scope(|threads| {
+        for (views, input) in views.chunks(share).zip(input.chunks_mut((share * size).max(1))) {
+            threads.spawn(move || {
+                views.iter().zip(input.chunks_exact_mut(size)).for_each(|(v, input)| v.cut(input, frame, region));
+            });
+        }
+    });
+}
+
 /// Colour at a point, blended from the four pixels around it.
 #[inline]
 fn sample(frame: &Frame, [left, top, width, height]: [usize; 4], (x, y): (f32, f32)) -> [f32; 3] {
@@ -111,5 +126,21 @@ mod tests {
         v.cut(&mut input, &picture(), [50, 0, 50, 60]);
         let middle = 10 * 20 + 10;
         assert_eq!((input[middle - 2], input[middle + 2]), (PADDING, 255.0));
+    }
+
+    #[test]
+    fn many_views_are_cut_out_like_single_ones() {
+        let view = |i: usize| View { center: (40.0 + i as f32, 30.0), right: (0.5, 0.1), width: 20, height: 30 };
+        for count in [1, 2, 7, 40] {
+            let views: Vec<_> = (0..count).map(view).collect();
+            let mut together = vec![7.0; 3];
+            cut_all(&views, &mut together, &picture(), [0, 0, 100, 60]);
+            let mut single = vec![0.0; views[0].values()];
+            assert_eq!(together.len(), count * single.len());
+            for (view, part) in views.iter().zip(together.chunks_exact(single.len())) {
+                view.cut(&mut single, &picture(), [0, 0, 100, 60]);
+                assert_eq!(part, single);
+            }
+        }
     }
 }

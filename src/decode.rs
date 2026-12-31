@@ -27,6 +27,8 @@ pub struct Corner {
     pub y: f32,
     /// Vector from the index to the centre of the card.
     pub to_center: (f32, f32),
+    /// Whether it has been seen from close by.
+    pub seen_closely: bool,
 }
 
 impl Corner {
@@ -41,7 +43,7 @@ impl Corner {
     }
 
     pub fn new(reading: Reading, (x, y): (f32, f32), to_center: (f32, f32)) -> Self {
-        Self { card: reading.card(), confidence: reading.confidence(), reading, x, y, to_center }
+        Self { card: reading.card(), confidence: reading.confidence(), reading, x, y, to_center, seen_closely: false }
     }
 }
 
@@ -53,6 +55,8 @@ pub struct Detection {
     /// The likeliest card, and how sure it is from 0 to 1. Both follow from the reading.
     pub card: Card,
     pub confidence: f32,
+    /// Whether two different prints, the index and the pips, both show this value.
+    pub proven: bool,
     /// Card centre.
     pub x: f32,
     pub y: f32,
@@ -64,7 +68,14 @@ pub struct Detection {
 
 impl Detection {
     pub fn new(reading: Reading, (x, y): (f32, f32), size: f32, corners: Vec<(f32, f32)>) -> Self {
-        Self { card: reading.card(), confidence: reading.confidence(), reading, x, y, size, corners }
+        Self { card: reading.card(), confidence: reading.confidence(), proven: false, reading, x, y, size, corners }
+    }
+
+    /// Whether this is something in the picture on `card`, and no card itself: it lies on that card, but no
+    /// card is so much smaller than another one at the same place.
+    pub fn is_artwork_of(&self, card: &Self) -> bool {
+        let on_it = |at: &(f32, f32)| distance(*at, (card.x, card.y)) < 0.5 * card.size;
+        card.corners.len() > 1 && self.size < 0.5 * card.size && self.corners.iter().all(on_it)
     }
 
     /// The same card, but with another value.
@@ -148,7 +159,7 @@ fn is_beside(a: &Corner, b: &Corner) -> bool {
 /// How far a vector may be off the true one, as a fraction of its length: with nothing but
 /// two opposite corners to go by, and when more corners complete the rectangle of a card.
 const MAX_MISFIT: f32 = 0.42;
-const MAX_MISFIT_COMPLETED: f32 = 0.45;
+const MAX_MISFIT_COMPLETED: f32 = 0.65;
 
 /// How well a card explains the corners: whether two opposite ones are alike, how many have
 /// that value, how many it has in all, and how well the vectors fit.
@@ -158,8 +169,8 @@ type Rank = (bool, usize, usize, f32);
 /// also those where such a card has its other two. Returns their indices.
 ///
 /// Opposite corners with different values are one misread card too if another corner completes the
-/// rectangle, or both others where the vectors are far off. Such a card is only considered when no
-/// other is left.
+/// rectangle. Such a card is only considered when no other is left. Where the vectors are far off, three
+/// corners must have the same value, or all four must be there.
 ///
 /// Positions are precise and vectors are not, so a card's shape decides, not where the vectors end.
 fn most_complete_card(corners: &[Corner]) -> Option<Vec<usize>> {
@@ -183,11 +194,16 @@ fn most_complete_card(corners: &[Corner]) -> Option<Vec<usize>> {
                 let fit = |k: &usize| (corners[*k].fits(a), -off(k));
                 members.extend(side.into_iter().max_by(|k, l| fit(k).partial_cmp(&fit(l)).expect("numbers")));
             }
-            let enough = 2 + usize::from(misfit > MAX_MISFIT) + usize::from(!alike);
-            if members.len() < enough {
+            let same = members.iter().filter(|k| corners[**k].fits(a)).count();
+            let enough = if misfit > MAX_MISFIT {
+                // Cards laid out in rows have corners like that too, but not with the same value.
+                same >= 3 || (same == 2 && members.len() == 4)
+            } else {
+                members.len() >= 2 + usize::from(!alike)
+            };
+            if !enough {
                 continue;
             }
-            let same = members.iter().filter(|k| corners[**k].fits(a)).count();
             let rank = (alike, same, members.len(), -misfit);
             if best.as_ref().is_none_or(|(r, _)| rank > *r) {
                 best = Some((rank, members));
@@ -209,10 +225,11 @@ fn is_vertex(c: &Corner, a: &Corner, center: (f32, f32)) -> bool {
     let (long, half) = (to_c.0.hypot(to_c.1), to_a.0.hypot(to_a.1));
     // The diagonals between the indices of a card cross at about 64 degrees, seen at a flat angle at up to
     // 90. But then it can also be the corner of a card laid crosswise, so its value has to be the same.
-    let least = if c.fits(a) { 0.0 } else { 0.25 };
+    // Seen from close by, the nearer half of a card is larger.
+    let (least, longest) = if c.fits(a) { (0.0, 1.3) } else { (0.25, 1.15) };
     let diagonals = (to_c.0 * to_a.0 + to_c.1 * to_a.1).abs() / (long * half).max(f32::EPSILON);
     let inward = -(to_c.0 * c.to_center.0 + to_c.1 * c.to_center.1) / (long * size(c) / 2.0).max(f32::EPSILON);
-    (0.7..1.15).contains(&(long / half.max(f32::EPSILON))) && (least..0.7).contains(&diagonals) && inward > 0.5
+    (0.7..longest).contains(&(long / half.max(f32::EPSILON))) && (least..0.7).contains(&diagonals) && inward > 0.5
 }
 
 fn is_left(c: &Corner, a: &Corner, center: (f32, f32)) -> bool {
@@ -525,6 +542,56 @@ mod tests {
                 assert!(found[0].confidence < 0.8, "without corner {hidden}: {found:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_very_large_card_with_no_two_opposite_corners_alike_is_one_card() {
+        // A real photo. On a card this large the vectors are less than half as long as they should be.
+        let five = merge(vec![
+            reading("5S", 0.48, 305.0, 414.0, 86.0, 136.0),
+            reading("3S", 0.50, 686.0, 399.0, 28.0, 143.0),
+            reading("5S", 0.51, 338.0, 1061.0, -93.0, -151.0),
+            reading("3S", 0.58, 739.0, 1026.0, -78.0, -135.0),
+        ]);
+        assert_eq!(five.len(), 1, "{five:?}");
+        assert!((700.0..780.0).contains(&five[0].size), "{five:?}");
+        assert!(five[0].confidence < 0.6, "the doubt must show: {five:?}");
+    }
+
+    #[test]
+    fn a_tiny_card_inside_another_one_is_artwork() {
+        let seen = |at: (f32, f32), size: f32, corners: &[(f32, f32)]| {
+            Detection::new(Reading::of("7S".parse().unwrap(), 0.9), at, size, corners.to_vec())
+        };
+        // A real jack from close by, and something in its picture.
+        let jack = seen((640.0, 360.0), 620.0, &[(460.0, 107.0), (820.0, 613.0)]);
+        assert!(seen((600.0, 300.0), 65.0, &[(580.0, 275.0)]).is_artwork_of(&jack));
+        assert!(!seen((600.0, 300.0), 500.0, &[(580.0, 275.0)]).is_artwork_of(&jack), "a card lying on it");
+        assert!(!seen((1000.0, 300.0), 65.0, &[(980.0, 275.0)]).is_artwork_of(&jack), "beside it");
+        assert!(!jack.is_artwork_of(&jack));
+        let covered = seen((640.0, 360.0), 620.0, &[(460.0, 107.0)]);
+        assert!(!seen((600.0, 300.0), 65.0, &[(580.0, 275.0)]).is_artwork_of(&covered), "its size is only a guess");
+    }
+
+    #[test]
+    fn a_card_that_fills_the_picture_is_one_card() {
+        // Real photos, cut so tightly that the network sees no edges and takes the cards for wider ones.
+        let two = merge(vec![
+            corner("2H", 714.0, 138.0, 478.0, 412.0),
+            corner("2H", 1202.0, 142.0, -440.0, 398.0),
+            corner("2H", 708.0, 936.0, 470.0, -430.0),
+            corner("2H", 1206.0, 938.0, -374.0, -576.0),
+        ]);
+        assert_eq!(two.len(), 1, "{two:?}");
+        assert!((two[0].x - 957.0).abs() < 5.0 && (two[0].y - 538.0).abs() < 5.0, "{two:?}");
+        // This one is seen at an angle too.
+        let seven = merge(vec![
+            corner("7H", 1070.0, 196.0, -214.0, 344.0),
+            corner("7H", 604.0, 248.0, 490.0, 272.0),
+            corner("7H", 1348.0, 854.0, -596.0, -266.0),
+            corner("7H", 794.0, 954.0, 234.0, -360.0),
+        ]);
+        assert_eq!(seven.len(), 1, "{seven:?}");
     }
 
     #[test]

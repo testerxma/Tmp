@@ -14,6 +14,8 @@ pub const SIDE: usize = 416;
 const CARD: f32 = 320.0;
 /// How far from the centre of its card a corner may be for a view to show all of it, in card sizes.
 const REACH: f32 = 0.62;
+/// Two views show the same corner if it is this close, in card sizes.
+pub const SAME_CORNER: f32 = 0.1;
 /// How many of the views must show a corner for it to be there.
 const MIN_VIEWS: f32 = 0.5;
 
@@ -101,6 +103,20 @@ impl Memory {
     }
 }
 
+/// `corners`, of which `cards` were made up, after a look at the `chosen` ones. What was `found` replaces what was
+/// there before, except for the corners of other cards, and those an earlier look has shown.
+pub fn replace(corners: Vec<Corner>, cards: &[Detection], chosen: &[Detection], found: Vec<Corner>) -> Vec<Corner> {
+    let stays = |c: &Corner| {
+        let at = (c.x, c.y);
+        let of_another = cards.iter().any(|d| d.corners.contains(&at) && !chosen.contains(d));
+        let is_same = |o: &Corner| (o.x - c.x).hypot(o.y - c.y) < SAME_CORNER * c.size();
+        of_another || !chosen.iter().any(|d| covers(d, at)) || (c.seen_closely && !found.iter().any(is_same))
+    };
+    let mut left: Vec<_> = corners.into_iter().filter(stays).collect();
+    left.extend(found);
+    left
+}
+
 /// One corner for each index that at least half of the views show, with the value most of them read.
 /// Corners closer than `near` are the same one.
 pub fn agree(views: Vec<Vec<Corner>>, near: f32) -> Vec<Corner> {
@@ -123,11 +139,14 @@ pub fn agree(views: Vec<Vec<Corner>>, near: f32) -> Vec<Corner> {
 fn average(readings: &[Corner]) -> Corner {
     let mean = |f: fn(&Corner) -> f32| readings.iter().map(f).sum::<f32>() / readings.len() as f32;
     let reading = Reading::mean(&readings.iter().map(|c| (c.reading, 1.0)).collect::<Vec<_>>());
-    Corner::new(reading, (mean(|c| c.x), mean(|c| c.y)), (mean(|c| c.to_center.0), mean(|c| c.to_center.1)))
+    let to_center = (mean(|c| c.to_center.0), mean(|c| c.to_center.1));
+    Corner { seen_closely: true, ..Corner::new(reading, (mean(|c| c.x), mean(|c| c.y)), to_center) }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
 
     fn detection(x: f32, y: f32, size: f32) -> Detection {
@@ -233,5 +252,37 @@ mod tests {
         assert!((1..=3).contains(&within(4.0, 5.0)), "later now and then: {looks:?}");
         let another = card.read_as(Reading::of("KD".parse().unwrap(), 0.5));
         assert_eq!(memory.choose(&[another], 4, time).len(), 1, "a card laid on top is looked at at once");
+    }
+
+    #[test]
+    fn what_a_look_finds_replaces_what_was_there_before() {
+        let card = |corners: &[&Corner]| Detection {
+            corners: corners.iter().map(|c| (c.x, c.y)).collect(),
+            ..detection(50.0, 50.0, 200.0)
+        };
+        let (rough, again) = (corner("7S", 40.0, 0.5), corner("AS", 42.0, 0.9));
+        let looked_at = card(&[&rough]);
+        let looks = |corners: &[Corner], found: &[Corner]| {
+            replace(corners.to_vec(), from_ref(&looked_at), from_ref(&looked_at), found.to_vec())
+        };
+        assert_eq!(looks(from_ref(&rough), from_ref(&again)), *from_ref(&again));
+        assert_eq!(looks(from_ref(&rough), &[]), [], "not a card, seen from close by");
+        let elsewhere = corner("KD", 900.0, 0.5);
+        assert_eq!(looks(&[rough.clone(), elsewhere.clone()], &[]), [elsewhere]);
+        // The view of the card shows part of another one, which was not looked at.
+        let other = corner("2C", 90.0, 0.5);
+        let cards = [looked_at.clone(), card(&[&other])];
+        let left = replace(vec![rough, other.clone()], &cards, &cards[..1], vec![again.clone()]);
+        assert_eq!(left, [other, again]);
+    }
+
+    #[test]
+    fn a_corner_that_one_look_has_shown_is_not_lost_in_the_next() {
+        let shown = agree(vec![vec![corner("JH", 40.0, 0.9)]], 5.0).remove(0);
+        let card = Detection { corners: vec![(shown.x, shown.y)], ..detection(50.0, 50.0, 200.0) };
+        let cards = [card];
+        assert_eq!(replace(vec![shown.clone()], &cards, &cards, vec![]), *from_ref(&shown));
+        let again = corner("JH", 42.0, 0.95);
+        assert_eq!(replace(vec![shown], &cards, &cards, vec![again.clone()]), [again]);
     }
 }
