@@ -6,6 +6,7 @@
 //! corners of one card are recognised as a single card.
 
 use crate::card::Card;
+use crate::reading::Reading;
 
 /// Network output channels per cell. See `training/model.py`.
 pub const CHANNELS: usize = 22;
@@ -14,34 +15,62 @@ pub const STRIDE: f32 = 4.0;
 /// Colour where there is no picture: the value the network treats as zero.
 pub const PADDING: f32 = 128.0;
 const VECTOR_UNIT: f32 = 64.0;
-/// A corner whose value is less certain than this is not worth a guess.
-const MIN_READABLE: f32 = 0.2;
 
 /// One visible card index, in input pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Corner {
+    pub reading: Reading,
+    /// The likeliest card, and how sure it is from 0 to 1. Both follow from the reading.
     pub card: Card,
+    pub confidence: f32,
     pub x: f32,
     pub y: f32,
     /// Vector from the index to the centre of the card.
     pub to_center: (f32, f32),
-    /// How sure the value is, from 0 to 1.
-    pub confidence: f32,
+}
+
+impl Corner {
+    /// Size of the card this corner seems to belong to, measured like that of a [`Detection`].
+    pub fn size(&self) -> f32 {
+        size(self)
+    }
+
+    /// Whether both can have the same value.
+    fn fits(&self, other: &Self) -> bool {
+        self.card == other.card || self.reading.fits(&other.reading)
+    }
+
+    pub fn new(reading: Reading, (x, y): (f32, f32), to_center: (f32, f32)) -> Self {
+        Self { card: reading.card(), confidence: reading.confidence(), reading, x, y, to_center }
+    }
 }
 
 /// One physical card seen in one frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Detection {
+    /// Doubtful when the corners disagree.
+    pub reading: Reading,
+    /// The likeliest card, and how sure it is from 0 to 1. Both follow from the reading.
     pub card: Card,
+    pub confidence: f32,
     /// Card centre.
     pub x: f32,
     pub y: f32,
     /// Distance between the card's two indices, a little less than its height.
     pub size: f32,
-    /// How sure the value is, from 0 to 1. Lower when the corners disagree.
-    pub confidence: f32,
     /// Where the visible indices are: up to two, or four on French decks.
     pub corners: Vec<(f32, f32)>,
+}
+
+impl Detection {
+    pub fn new(reading: Reading, (x, y): (f32, f32), size: f32, corners: Vec<(f32, f32)>) -> Self {
+        Self { card: reading.card(), confidence: reading.confidence(), reading, x, y, size, corners }
+    }
+
+    /// The same card, but with another value.
+    pub fn read_as(self, reading: Reading) -> Self {
+        Self::new(reading, (self.x, self.y), self.size, self.corners)
+    }
 }
 
 /// Reads corners out of a `CHANNELS x rows x cols` output.
@@ -50,13 +79,6 @@ pub fn corners(cells: &[f32], rows: usize, cols: usize, min_visible: f32) -> Vec
     assert_eq!(cells.len(), CHANNELS * rows * cols, "unexpected network output size");
     let plane = rows * cols;
     let heat = &cells[..plane];
-    let best = |channels: std::ops::Range<usize>, i: usize| {
-        channels
-            .clone()
-            .map(|c| (c - channels.start, cells[c * plane + i]))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .expect("channel range is not empty")
-    };
     let mut out = vec![];
     for row in 0..rows {
         for col in 0..cols {
@@ -64,20 +86,11 @@ pub fn corners(cells: &[f32], rows: usize, cols: usize, min_visible: f32) -> Vec
             if heat[i] < min_visible || !is_peak(heat, rows, cols, row, col) {
                 continue;
             }
-            let (rank, rank_p) = best(5..18, i);
-            let (suit, suit_p) = best(18..22, i);
-            let confidence = rank_p * suit_p;
-            if confidence < MIN_READABLE {
-                continue;
-            }
             let at = |c: usize| cells[c * plane + i];
-            out.push(Corner {
-                card: Card::new(rank, suit),
-                x: (col as f32 + 0.5 + at(1)) * STRIDE,
-                y: (row as f32 + 0.5 + at(2)) * STRIDE,
-                to_center: (at(3) * VECTOR_UNIT, at(4) * VECTOR_UNIT),
-                confidence,
-            });
+            let reading =
+                Reading { ranks: std::array::from_fn(|r| at(5 + r)), suits: std::array::from_fn(|s| at(18 + s)) };
+            let place = ((col as f32 + 0.5 + at(1)) * STRIDE, (row as f32 + 0.5 + at(2)) * STRIDE);
+            out.push(Corner::new(reading, place, (at(3) * VECTOR_UNIT, at(4) * VECTOR_UNIT)));
         }
     }
     out
@@ -103,8 +116,15 @@ pub fn merge(mut corners: Vec<Corner>) -> Vec<Detection> {
     corners.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
     let mut kept: Vec<Corner> = vec![];
     for c in corners {
-        if kept.iter().all(|k| distance((k.x, k.y), (c.x, c.y)) > 0.1 * size(k).min(size(&c))) {
-            kept.push(c);
+        let near = |k: &Corner| distance((k.x, k.y), (c.x, c.y)) <= 0.1 * size(k).min(size(&c));
+        if kept.iter().any(near) {
+            continue;
+        }
+        match kept.iter_mut().find(|k| is_beside(k, &c)) {
+            // The index is farther out than the pips.
+            Some(k) if size(&c) > size(k) => *k = c,
+            Some(_) => {}
+            None => kept.push(c),
         }
     }
 
@@ -117,10 +137,18 @@ pub fn merge(mut corners: Vec<Corner>) -> Vec<Detection> {
     found
 }
 
+/// Whether one of these is an index and the other a pip next to it, taken for one: they have the same value and are
+/// close together, and yet point to the same centre. The indices of two cards would be as far apart as the centres.
+fn is_beside(a: &Corner, b: &Corner) -> bool {
+    let center = |c: &Corner| (c.x + c.to_center.0, c.y + c.to_center.1);
+    let apart = distance((a.x, a.y), (b.x, b.y));
+    a.fits(b) && apart < 0.22 * size(a).min(size(b)) && distance(center(a), center(b)) < 0.6 * apart
+}
+
 /// How far a vector may be off the true one, as a fraction of its length: with nothing but
 /// two opposite corners to go by, and when more corners complete the rectangle of a card.
 const MAX_MISFIT: f32 = 0.42;
-const MAX_MISFIT_COMPLETED: f32 = 0.65;
+const MAX_MISFIT_COMPLETED: f32 = 0.45;
 
 /// How well a card explains the corners: whether two opposite ones are alike, how many have
 /// that value, how many it has in all, and how well the vectors fit.
@@ -138,7 +166,7 @@ fn most_complete_card(corners: &[Corner]) -> Option<Vec<usize>> {
     let mut best: Option<(Rank, Vec<usize>)> = None;
     for (i, a) in corners.iter().enumerate() {
         for (j, b) in corners.iter().enumerate().skip(i + 1) {
-            let alike = a.card == b.card;
+            let alike = a.fits(b);
             let center = ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
             let misfit = misfit(a, center).max(misfit(b, center));
             if misfit > MAX_MISFIT_COMPLETED {
@@ -152,14 +180,14 @@ fn most_complete_card(corners: &[Corner]) -> Option<Vec<usize>> {
             let mut members = vec![i, j];
             for side in [left, right] {
                 let off = |k: &usize| (distance((corners[*k].x, corners[*k].y), center) / reach - 1.0).abs();
-                let fit = |k: &usize| (corners[*k].card == a.card, -off(k));
+                let fit = |k: &usize| (corners[*k].fits(a), -off(k));
                 members.extend(side.into_iter().max_by(|k, l| fit(k).partial_cmp(&fit(l)).expect("numbers")));
             }
             let enough = 2 + usize::from(misfit > MAX_MISFIT) + usize::from(!alike);
             if members.len() < enough {
                 continue;
             }
-            let same = members.iter().filter(|k| corners[**k].card == a.card).count();
+            let same = members.iter().filter(|k| corners[**k].fits(a)).count();
             let rank = (alike, same, members.len(), -misfit);
             if best.as_ref().is_none_or(|(r, _)| rank > *r) {
                 best = Some((rank, members));
@@ -181,7 +209,7 @@ fn is_vertex(c: &Corner, a: &Corner, center: (f32, f32)) -> bool {
     let (long, half) = (to_c.0.hypot(to_c.1), to_a.0.hypot(to_a.1));
     // The diagonals between the indices of a card cross at about 64 degrees, seen at a flat angle at up to
     // 90. But then it can also be the corner of a card laid crosswise, so its value has to be the same.
-    let least = if c.card == a.card { 0.0 } else { 0.25 };
+    let least = if c.fits(a) { 0.0 } else { 0.25 };
     let diagonals = (to_c.0 * to_a.0 + to_c.1 * to_a.1).abs() / (long * half).max(f32::EPSILON);
     let inward = -(to_c.0 * c.to_center.0 + to_c.1 * c.to_center.1) / (long * size(c) / 2.0).max(f32::EPSILON);
     (0.7..1.15).contains(&(long / half.max(f32::EPSILON))) && (least..0.7).contains(&diagonals) && inward > 0.5
@@ -224,11 +252,19 @@ fn pair_up(corners: &[Corner]) -> Vec<Vec<&Corner>> {
 /// laid crosswise share a centre too, but their corners are then a right angle apart.
 fn same_card(a: &Corner, b: &Corner) -> Option<(bool, f32)> {
     let cos = cos_between(a, b);
-    let misread = a.card != b.card;
+    let misread = !a.fits(b);
     let (_, gap) = meet(a, b, if misread { 1.2 } else { 1.7 });
-    let fits = if misread { gap < 0.08 && cos.abs() > 0.2 } else { gap < 0.25 };
+    let fits = match () {
+        _ if misread => gap < 0.08 && cos.abs() > 0.2,
+        // Two covered cards with the same value hardly ever lie so that just these two corners can be seen.
+        _ if cos < OPPOSITE => gap < 0.4,
+        _ => gap < 0.25,
+    };
     (fits && cos < 0.8).then_some((misread, gap))
 }
+
+/// Corners that point in directions with a smaller cosine than this are opposite ones.
+const OPPOSITE: f32 = -0.8;
 
 /// Where two corners best agree on a centre: the factor to stretch both vectors by, and how far
 /// apart the two centres then are, in card sizes. The network knows the direction of the centre
@@ -246,8 +282,8 @@ fn to_detection(corners: &[&Corner]) -> Detection {
     let opposite =
         corners.iter().enumerate().flat_map(|(i, a)| corners[i + 1..].iter().map(move |b| (*a, *b))).find(|(a, b)| {
             let center = ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
-            misfit(a, center).max(misfit(b, center))
-                <= if corners.len() > 2 { MAX_MISFIT_COMPLETED } else { MAX_MISFIT }
+            let limit = if corners.len() > 2 { MAX_MISFIT_COMPLETED } else { MAX_MISFIT };
+            misfit(a, center).max(misfit(b, center)) <= limit || cos_between(a, b) < OPPOSITE
         });
     let (x, y, size) = match opposite {
         // Two opposite corners fix the centre better than any estimate.
@@ -258,18 +294,8 @@ fn to_detection(corners: &[&Corner]) -> Detection {
             (mean(&|c| c.x + k * c.to_center.0), mean(&|c| c.y + k * c.to_center.1), k * mean(&size))
         }
     };
-    let votes = |card: Card| corners.iter().filter(|c| c.card == card).map(|c| c.confidence).sum::<f32>();
-    let best = corners.iter().max_by(|a, b| votes(a.card).total_cmp(&votes(b.card))).expect("a group has members");
-    let agreement = votes(best.card) / corners.iter().map(|c| c.confidence).sum::<f32>();
-    let surest = corners.iter().filter(|c| c.card == best.card).map(|c| c.confidence).fold(0.0, f32::max);
-    Detection {
-        card: best.card,
-        x,
-        y,
-        size,
-        confidence: surest * agreement,
-        corners: corners.iter().map(|c| (c.x, c.y)).collect(),
-    }
+    let reading = Reading::of_same_print(&corners.iter().map(|c| c.reading).collect::<Vec<_>>());
+    Detection::new(reading, (x, y), size, corners.iter().map(|c| (c.x, c.y)).collect())
 }
 
 /// Cosine of the angle between the directions in which two corners see their centre.
@@ -295,7 +321,7 @@ mod tests {
     }
 
     fn corner(c: &str, x: f32, y: f32, dx: f32, dy: f32) -> Corner {
-        Corner { card: card(c), x, y, to_center: (dx, dy), confidence: 0.9 }
+        reading(c, 0.9, x, y, dx, dy)
     }
 
     /// Output grid with nothing in it, plus a way to draw an index.
@@ -367,14 +393,28 @@ mod tests {
     }
 
     #[test]
-    fn a_clear_index_with_an_unreadable_rank_is_dropped() {
+    fn a_clear_index_with_an_unreadable_rank_is_kept_for_the_second_reader() {
         let mut g = Grid::new(20, 30);
         g.set(0, 5, 5, 0.95);
         for r in 0..13 {
             g.set(5 + r, 5, 5, 1.0 / 13.0);
         }
         g.set(18, 5, 5, 1.0);
-        assert!(g.corners().is_empty());
+        let found = g.corners();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].confidence < 0.1);
+    }
+
+    #[test]
+    fn corners_that_may_have_the_same_value_are_treated_as_if_they_had() {
+        // The vectors are rough, and each corner leaves it open whether it is a spade or a club.
+        let doubt = |spade: f32| Reading { suits: [spade, 0.0, 0.0, 1.0 - spade], ..Reading::of(card("7S"), 1.0) };
+        let found = merge(vec![
+            Corner::new(doubt(0.55), (100.0, 100.0), (52.0, 52.0)),
+            Corner::new(doubt(0.45), (180.0, 220.0), (-52.0, -52.0)),
+        ]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].x, found[0].y), (140.0, 160.0), "in the middle between two opposite corners");
     }
 
     #[test]
@@ -488,17 +528,15 @@ mod tests {
     }
 
     #[test]
-    fn a_very_large_card_with_no_two_opposite_corners_alike_is_one_card() {
-        // A real photo. On a card this large the vectors are less than half as long as they should be.
-        let five = merge(vec![
-            reading("5S", 0.48, 305.0, 414.0, 86.0, 136.0),
-            reading("3S", 0.50, 686.0, 399.0, 28.0, 143.0),
-            reading("5S", 0.51, 338.0, 1061.0, -93.0, -151.0),
-            reading("3S", 0.58, 739.0, 1026.0, -78.0, -135.0),
+    fn corners_of_several_cards_in_a_grid_are_not_one_large_card() {
+        // Real corners of a deck laid out in rows: of a seven, of the seven above it, and of the six beside it.
+        // They form the rectangle of a card twice as large, but the vectors say otherwise.
+        let found = merge(vec![
+            corner("7H", 588.0, 578.0, -38.0, -52.0),
+            corner("7H", 510.0, 324.0, 38.0, 51.0),
+            corner("6H", 414.0, 472.0, 38.0, 52.0),
         ]);
-        assert_eq!(five.len(), 1, "{five:?}");
-        assert!((700.0..780.0).contains(&five[0].size), "{five:?}");
-        assert!(five[0].confidence < 0.6, "the doubt must show: {five:?}");
+        assert_eq!(found.len(), 3, "{found:?}");
     }
 
     #[test]
@@ -591,6 +629,22 @@ mod tests {
     }
 
     #[test]
+    fn opposite_corners_that_point_past_each_other_are_one_card() {
+        // Real readings of a small four of clubs, all of it visible.
+        for (one, other) in [
+            ((935.0, 677.0, 60.0, 30.0), (1014.0, 783.0, -43.0, -50.0)),
+            ((932.0, 682.0, 56.0, 24.0), (1009.0, 787.0, -47.0, -55.0)),
+            ((937.0, 677.0, 61.0, 27.0), (1016.0, 780.0, -48.0, -48.0)),
+        ] {
+            let at = |(x, y, dx, dy)| reading("4C", 0.98, x, y, dx, dy);
+            let found = merge(vec![at(one), at(other)]);
+            assert_eq!(found.len(), 1, "{found:?}");
+            let middle = ((one.0 + other.0) / 2.0, (one.1 + other.1) / 2.0);
+            assert_eq!((found[0].x, found[0].y), middle, "opposite corners show exactly where the centre is");
+        }
+    }
+
+    #[test]
     fn two_identical_cards_side_by_side_stay_two() {
         let found = merge(vec![
             corner("7S", 100.0, 100.0, 40.0, 60.0),
@@ -599,6 +653,22 @@ mod tests {
             corner("7S", 300.0, 220.0, -40.0, -60.0),
         ]);
         assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn a_pip_next_to_the_index_is_not_another_index() {
+        // Real readings of an eight of clubs: both corners, and the pip beside one of them, which points to the same centre.
+        let found = merge(vec![
+            reading("8C", 1.0, 824.0, 372.0, 36.0, 52.0),
+            reading("8C", 1.0, 892.0, 480.0, -33.0, -56.0),
+            reading("8C", 0.9, 875.0, 477.0, -24.0, -57.0),
+        ]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].corners.len(), 2);
+        // The same with the other corner covered.
+        let found =
+            merge(vec![reading("8C", 1.0, 892.0, 480.0, -33.0, -56.0), reading("8C", 0.9, 875.0, 477.0, -24.0, -57.0)]);
+        assert_eq!(found.len(), 1, "{found:?}");
     }
 
     #[test]
@@ -614,7 +684,7 @@ mod tests {
     }
 
     fn reading(c: &str, confidence: f32, x: f32, y: f32, dx: f32, dy: f32) -> Corner {
-        Corner { confidence, ..corner(c, x, y, dx, dy) }
+        Corner::new(Reading::of(card(c), confidence), (x, y), (dx, dy))
     }
 
     #[test]
@@ -647,6 +717,26 @@ mod tests {
         let found = g.corners();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].confidence, 0.5, "how sure the value is, not how visible the corner is");
+    }
+
+    #[test]
+    fn a_doubt_between_two_suits_is_passed_on() {
+        let mut g = Grid::new(20, 30);
+        g.index(5, 5, 0.9, 6, 0);
+        g.set(18, 5, 5, 0.6);
+        g.set(21, 5, 5, 0.4);
+        let found = g.corners();
+        assert_eq!((found[0].card, found[0].reading.suits), (card("7S"), [0.6, 0.0, 0.0, 0.4]));
+        let found = merge(vec![found[0].clone()]);
+        assert_eq!((found[0].confidence, found[0].reading.suits), (0.6, [0.6, 0.0, 0.0, 0.4]));
+    }
+
+    #[test]
+    fn a_blurred_corner_does_not_spoil_a_clear_one() {
+        let found =
+            merge(vec![reading("6S", 0.99, 100.0, 100.0, 40.0, 60.0), reading("6S", 0.4, 180.0, 220.0, -40.0, -60.0)]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].confidence > 0.98, "{found:?}");
     }
 
     #[test]

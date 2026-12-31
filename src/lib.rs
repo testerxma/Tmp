@@ -21,21 +21,28 @@ pub mod capture;
 pub mod card;
 pub mod closer;
 pub mod config;
+pub mod deck;
 pub mod decode;
 pub mod detector;
 pub mod draw;
 pub mod event;
+pub mod readers;
+pub mod reading;
 pub mod tracker;
+pub mod view;
 
 use anyhow::Result;
 
 use capture::Frame;
-use closer::Dismissed;
+use closer::Memory;
 use config::Config;
 use decode::Detection;
-use detector::Detector;
+use detector::{Care, Detector};
 use event::Event;
 use tracker::{Sighting, Tracked, Tracker};
+
+/// Closer looks at cards in one frame of a video. More would take too long.
+const LOOKS: usize = 4;
 
 /// The whole reader: pictures in, card events out.
 pub struct CardEye {
@@ -44,17 +51,17 @@ pub struct CardEye {
     tracker: Tracker,
     seen: Vec<Detection>,
     frames: u64,
-    dismissed: Dismissed,
+    memory: Memory,
 }
 
 impl CardEye {
     pub fn new(config: Config) -> Result<Self> {
         Ok(Self {
-            detector: Detector::new(config.min_confidence)?,
+            detector: Detector::new(config.min_confidence, config.search_width)?,
             tracker: Tracker::new(config.tracker.clone()),
             seen: vec![],
             frames: 0,
-            dismissed: Dismissed::default(),
+            memory: Memory::default(),
             config,
         })
     }
@@ -69,9 +76,9 @@ impl CardEye {
         self.seen = self.detector.detect(
             frame,
             self.config.region,
-            &angles,
+            Care { angles: &angles, cards: LOOKS },
             |card| tracker.knows(&Sighting::from(card)),
-            &mut self.dismissed,
+            &mut self.memory,
         )?;
         let sightings: Vec<_> = self.seen.iter().map(Sighting::from).collect();
         let changes = self.tracker.update(frame.time, &sightings);

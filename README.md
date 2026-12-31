@@ -31,18 +31,33 @@ cardeye run --camera "USB Camera" --camera-size 1920x1080 --preview
 cardeye run --stream rtmp://localhost/live/table            # a live stream
 cardeye run --file game.mp4 --output events.jsonl --annotate checked.mp4
 cardeye image photo.jpg                                     # test one photo
+cardeye deck --camera "USB Camera" --record deck.mp4        # test your own deck, see below
 ```
 
 Copy `cardeye.example.toml` to name the places on the table (dealer, players) and
 to change the speed or the thresholds, then add `--config my-table.toml`.
 
+### Check your own deck first
+
+How well cards are read depends on the deck, the camera and the light. `cardeye deck` measures it
+without anyone comparing anything: show it each of the 52 cards once, one after the other or several
+together. A card that is misread then shows up twice, and its own value never.
+
+```
+51 of 52 cards were read.
+Never read: 9S
+9C was read 2 times, at 64 s and 70 s: one of them was probably 9S
+The cards were about 210 pixels tall in the picture.
+```
+
+With `--record` the video is kept, to look at the moment in question or to improve the reading with it.
+
 ### Camera position
 
 - Above the table, looking down. A tilt of 30 degrees is fine.
-- Cards 100 to 300 pixels tall in the analysed picture (1280 wide by default).
-  `cardeye image` prints the `size` it measured.
-- The printed corner of each card must be visible: that is what is read.
-- Even light. Glare on glossy cards hides the corner.
+- Cards at least 100 pixels tall, more is better. Pictures up to 1920 pixels wide are read in full.
+- The printed corner of each card must be visible. If the whole card is, its pips are read as well.
+- Even light. Glare on glossy cards hides the print.
 
 ## Events
 
@@ -66,7 +81,7 @@ to change the speed or the thresholds, then add `--config my-table.toml`.
 `time` is in seconds from the start. `x`, `y` are fractions of the picture and
 `size` a fraction of its height. `table` is everything on the table after the change.
 Suits are `S` spades, `H` hearts, `D` diamonds, `C` clubs. Ranks are always written
-`A 2 .. 10 J Q K`, also for French decks marked `1 V D R`.
+`A 2 .. 10 J Q K`, also for French decks marked `1 V D R` and German ones marked `A B D K`.
 
 From Rust:
 
@@ -80,56 +95,56 @@ while let Some(frame) = frames.next_frame()? {
 ## How it works
 
 ```
-ffmpeg ──frames──> network ──corners──> decode ──cards──> tracker ──changes──> events
-capture.rs         detector.rs          decode.rs         tracker.rs           event.rs
-                        ^── closer.rs ──────┘
+ffmpeg ──frames──> detector ──corners──> decode ──cards──> readers ──values──> tracker ──changes──> events
+capture.rs         detector.rs           decode.rs         readers.rs          tracker.rs           event.rs
+                      ^── closer.rs, in case of doubt ─────────┘
 ```
 
 - **capture**: `ffmpeg` opens the source. A live source skips frames rather than
   falling behind, and is reopened when it drops.
 - **detector**: a small network finds the printed corners, because in a hand of
   overlapping cards the corner is often all there is to see. Each corner also points
-  at the centre of its card.
+  at the centre of its card. Large pictures are searched at a smaller size.
 - **decode**: corners that form the rectangle of a card are one card, so two identical
-  cards side by side stay two. If its corners are read differently it is one card in doubt.
-- **closer**: every card that has not been reported yet is looked at again. It is cut out
-  of the picture, brought to the size the network reads best, and read from four sides.
-  The value most views agree on counts. Before this, 5 of the 79 new photos were read as
-  a wrong card with confidence (640 pixels wide).
+  cards side by side stay two.
+- **readers**: now that it is known how the card lies, two more networks read it in the full picture.
+  One reads the index in each corner, upright and enlarged. The other looks at the pips, how many there are and
+  what shape they have. It was trained on cards with a wrong index in their corners, so it cannot copy from
+  the first one. On court cards it knows the suit, but not which court it is.
+- **reading**: puts both together. One reader can settle the doubt of the other, for example whether a
+  small blurred sign is a spade or a club. If they contradict each other the card is unclear.
+- **closer**: if the two are not sure, the place is searched again: cut out, enlarged, and from four sides.
 - **tracker**: weighs the readings of many frames, and decides what is a new card, a
   moved one, a misread, or unclear.
 
 ## Status
 
-Measured on 120 phone photos of a French deck (`1 V D R`), one card each, on tables with
-different light. 41 of them were used to tune the program, and to choose the network. No setting
-was chosen on the other 79, but they are not quite unseen any more: they were measured several
-times, and one fault that showed there was fixed (a card read differently on its two sides was
-taken for two cards).
+Measured on real photos of decks the networks were never trained on. "Sure" is a confidence of 0.9 or
+more (`sure` in the configuration); everything below is reported as unclear.
 
-| picture width | wrong card reported as sure | right card, sure | unclear or not seen |
+| photos | cards | right and sure | wrong but sure |
 |---|---|---|---|
-| 480 | 0 of 120 | 110 | 10 |
-| 640 | 0 of 120 | 113 | 7 |
-| 800 | 0 of 120 | 112 | 8 |
-| 1000 | 0 of 120 | 111 | 9 |
+| one card each, French deck, by phone | 120 | 120 | 0 |
+| several cards: blackjack, poker, patience, first group | 127 | 126 | 0 |
+| the same, second group, when it was read for the first time | 179 | 152 | 1 |
+| the same, second group, after the faults that showed there were fixed | 179 | 158 | 0 |
 
-- "Sure" is a confidence of 0.9 or more (`sure` in the configuration). No mistake in 120 photos
-  does not mean there are none: with 79 new photos, up to about 4 in 100 would still be possible.
-- The surest wrong reading had a confidence of 0.67, well below the limit of 0.9.
-- Every photo that stayed unclear at one of the widths (13 of them) shows a spade, whose small sign
-  in the corner can look like a club. Five are clearly shaken, and those are unclear at every width.
-- On one ace the text printed on the card gave a second, doubtful reading at two of the widths.
-- Two photos carry the wrong label in the collection (8♣ called 8♠); this is corrected here.
-  In a third one a 4♦ in a pile at the edge is read too, rightly.
+- The photos with several cards come from
+  [Wikimedia Commons](https://commons.wikimedia.org/wiki/Category:Blackjack); `training/tables.txt` lists
+  them. They were labelled by eye. The first group was used to improve the program. Only the row "for the
+  first time" shows what to expect from a deck and a camera nobody has tried yet.
+- No mistake in some hundred cards does not mean there are none. That is why unclear cards are reported.
+- Hard to read: large letters of poker decks when the cards are very close to the camera, letters printed as a
+  thin outline, German `B` and Austrian decks, corners that are partly covered.
 - The rendered video in `tests/data` is read without a mistake, from the file and as a live stream.
-- About 90 to 100 ms per frame on 4 cores. While new cards are being read it is slower.
-- Not tested yet: a real webcam, and real decks with `A J Q K` (only drawings of them).
+- Not tested yet: a real webcam.
 
 ## Training
 
-The network is trained only on rendered cards, from free artwork: the CC0 deck by
-Adrian Kennard and indices drawn with open fonts.
+All three networks are trained only on rendered cards, from free artwork: the CC0 deck by
+Adrian Kennard, and cards drawn in endlessly many styles with open fonts (`decks.py`). `scenes.py` lays
+them on a table and adds what a real camera adds: tilt, shadows, chips, fingers, blur, noise, and the way
+video stores colours, which makes thin red print look grey or black.
 
 ```sh
 cd training
@@ -137,12 +152,16 @@ npm pack @heruka_urgyen/react-playing-cards && tar xzf heruka*.tgz     # CC0 car
 node render_deck.cjs package/src/images sheets                         # needs playwright
 # put .ttf files with a variety of styles in fonts/
 pip install torch opencv-python-headless numpy pillow cairosvg onnx
-python train.py --sheets sheets --fonts fonts --out run --minutes 90
-python export.py run/model.pt ../models/cards.onnx
+python train.py --sheets sheets --fonts fonts --out run --minutes 90   # finds the corners
+python readers.py index --sheets sheets --fonts fonts --out run        # reads an index
+python readers.py pips --sheets sheets --fonts fonts --out run         # reads the pips
+python export.py corners run/model.pt ../models/cards.onnx
+python export.py index run/index.pt ../models/index.onnx
+python export.py pips run/pips.pt ../models/pips.onnx
 ```
 
 If your own deck is read badly, that is the place to fix it: add its font to
-`fonts/`, or its style to `procedural_deck` in `decks.py`, and train again with
+`fonts/`, or its style to `Style` in `decks.py`, and train again with
 `--resume run/model.pt`.
 
 ## Tests
@@ -151,4 +170,5 @@ If your own deck is read badly, that is the place to fix it: add its font to
 cargo test
 ```
 
-`tests/video.rs` runs everything on a rendered video of two dealt rounds.
+`tests/video.rs` runs everything on a rendered video of two dealt rounds, `tests/deck.rs` checks a deck
+with the beginning of it, and `tests/stop.rs` makes sure that a stopped program lets go of the camera.

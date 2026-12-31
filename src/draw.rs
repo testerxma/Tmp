@@ -78,6 +78,7 @@ fn label(frame: &mut Frame, x: f32, y: f32, text: &str, color: Color) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reading::Reading;
 
     fn card(x: f32, y: f32) -> Tracked {
         Tracked { id: 7, card: "10H".parse().unwrap(), x, y, size: 100.0, confidence: 1.0, was: None }
@@ -96,14 +97,7 @@ mod tests {
     fn drawing_over_the_edge_is_cut_off() {
         let mut frame = Frame { width: 40, height: 30, rgb: vec![0; 40 * 30 * 3], time: 0.0 };
         let zone = Zone { name: "é seat".into(), points: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]] };
-        let seen = Detection {
-            card: "AS".parse().unwrap(),
-            x: 0.0,
-            y: 0.0,
-            size: 500.0,
-            confidence: 1.0,
-            corners: vec![(-9.0, 45.0)],
-        };
+        let seen = Detection::new(Reading::UNKNOWN, (0.0, 0.0), 500.0, vec![(-9.0, 45.0)]);
         annotate(&mut frame, &[zone], &[seen], &[card(-5.0, 2.0), card(39.0, 29.0), card(900.0, 900.0)]);
     }
 }

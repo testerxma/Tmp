@@ -12,8 +12,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from decks import load_decks
-from model import CornerNet, to_input
+from decks import load_decks, new_decks
+from model import CornerNet, autocast, to_input
 from scenes import STRIDE, scene
 
 VEC = 64.0
@@ -55,10 +55,13 @@ class Scenes(torch.utils.data.IterableDataset):
         seed = self.seed + (info.id if info else 0)
         keep = (lambda i: i % 7 != 0) if self.train else (lambda i: i % 7 == 0)  # unseen fonts for validation
         decks = load_decks(self.args.sheets, self.args.fonts, self.args.decks, seed, keep)
+        more = new_decks(self.args.sheets, self.args.fonts, seed + 1000, keep)
         if not self.train:
             decks = decks[4:]
         rng = np.random.default_rng(seed)
         while True:
+            if self.train and rng.random() < .02:
+                decks[int(rng.integers(4, len(decks)))] = next(more)
             img, labels = scene(rng, decks, self.args.size)
             yield (img, *targets(labels, self.args.size))
 
@@ -109,12 +112,14 @@ def main():
     a.add_argument("--minutes", type=float, default=60)
     a.add_argument("--size", type=int, default=320)
     a.add_argument("--batch", type=int, default=16)
-    a.add_argument("--decks", type=int, default=60)
+    a.add_argument("--decks", type=int, default=50)
     a.add_argument("--lr", type=float, default=2e-3)
     a.add_argument("--workers", type=int, default=2)
+    a.add_argument("--threads", type=int, default=2)
     a.add_argument("--resume")
     args = a.parse_args()
     os.makedirs(args.out, exist_ok=True)
+    torch.set_num_threads(args.threads)
 
     seed = int(time.time())
     model = CornerNet().to(memory_format=torch.channels_last)
@@ -133,7 +138,7 @@ def main():
         for g in opt.param_groups:      # warm up, then cosine on wall-clock time
             g["lr"] = args.lr * min(1, (step + 1) / 100) * (.02 + .98 * .5 * (1 + math.cos(math.pi * t)))
         img, *y = next(data)
-        with torch.autocast("cpu", torch.bfloat16):
+        with autocast():
             out = model(to_input(img).contiguous(memory_format=torch.channels_last))
         loss = loss_fn(out.float(), *y)
         opt.zero_grad(set_to_none=True)

@@ -10,8 +10,10 @@ Every face is a CARD_W x CARD_H BGR image plus the centre and half extents of
 its top-left index (rank + suit). The bottom-right index is the same thing
 rotated by 180 degrees around the card centre.
 """
+import functools
 import glob
 import io
+import itertools
 import math
 import os
 import random
@@ -33,18 +35,6 @@ SUIT_PATH = {
     "D": "M-400 0C-350 0 0 -450 0 -500C0 -450 350 0 400 0C350 0 0 450 0 500C0 450 -350 0 -400 0Z",
     "C": "M30 150C35 385 85 400 130 500L-130 500C-85 400 -35 385 -30 150A10 10 0 0 0 -50 150A210 210 0 1 1 -124 -51A10 10 0 0 0 -110 -65A230 230 0 1 1 110 -65A10 10 0 0 0 124 -51A210 210 0 1 1 50 150A10 10 0 0 0 30 150Z",
 }
-PIPS = {
-    "A": [(.5, .5)], "2": [(.5, .2), (.5, .8)], "3": [(.5, .2), (.5, .5), (.5, .8)],
-    "4": [(.3, .2), (.7, .2), (.3, .8), (.7, .8)],
-    "5": [(.3, .2), (.7, .2), (.5, .5), (.3, .8), (.7, .8)],
-    "6": [(.3, .2), (.7, .2), (.3, .5), (.7, .5), (.3, .8), (.7, .8)],
-    "7": [(.3, .2), (.7, .2), (.5, .35), (.3, .5), (.7, .5), (.3, .8), (.7, .8)],
-    "8": [(.3, .2), (.7, .2), (.5, .35), (.3, .5), (.7, .5), (.5, .65), (.3, .8), (.7, .8)],
-    "9": [(.3, .2), (.7, .2), (.3, .4), (.7, .4), (.5, .5), (.3, .6), (.7, .6), (.3, .8), (.7, .8)],
-    "10": [(.3, .2), (.7, .2), (.5, .3), (.3, .4), (.7, .4), (.3, .6), (.7, .6), (.5, .7), (.3, .8), (.7, .8)],
-}
-
-
 @dataclass
 class Face:
     image: np.ndarray  # BGR, CARD_H x CARD_W
@@ -118,11 +108,15 @@ def suit_mask(suit, w, h, paths=SUIT_PATH):
     return cv2.resize(_SHAPES[path], (max(w, 1), max(h, 1)), interpolation=cv2.INTER_AREA)
 
 
-def glyph_mask(text, font_path, w, h):
-    """Rank glyph(s) cropped tight and stretched to w x h."""
+@functools.lru_cache(20000)
+def glyph_mask(text, font_path, w, h, weight=0):
+    """Rank glyph(s) cropped tight and stretched to w x h, with thicker or thinner lines than the font has."""
     font = ImageFont.truetype(font_path, 160)
-    im = Image.new("L", (600, 300), 0)
+    im = Image.new("L", (700, 300), 0)
     ImageDraw.Draw(im).text((60, 40), text, font=font, fill=255)
+    if weight:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * abs(weight) + 1,) * 2)
+        im = Image.fromarray((cv2.dilate if weight > 0 else cv2.erode)(np.array(im), kernel))
     return np.array(im.crop(im.getbbox()).resize((w, h), Image.LANCZOS))
 
 
@@ -137,6 +131,12 @@ def paint(img, mask, cx, cy, color):
     roi[:] = roi * (1 - a) + np.array(color, np.float32) * a
 
 
+def paint_twice(img, mask, cx, cy, color):
+    """Once more upside down on the opposite side of the card, like all that is printed near an edge."""
+    paint(img, mask, cx, cy, color)
+    paint(img, mask[::-1, ::-1], CARD_W - cx, CARD_H - cy, color)
+
+
 def ink(rng, suit, four_color):
     def j(c, s=18):
         return tuple(float(np.clip(v + rng.uniform(-s, s), 0, 255)) for v in c)
@@ -144,7 +144,9 @@ def ink(rng, suit, four_color):
         return j((190, 70, 20))
     if four_color and suit == "C":
         return j((40, 130, 20))
-    return j((35, 25, 205), 28) if suit in "HD" else j((25, 25, 25))
+    if suit in "HD":
+        return j((rng.uniform(15, 60), rng.uniform(10, 60), rng.uniform(145, 230)), 10)
+    return j((25, 25, 25))
 
 
 def _measure_index(img, max_x, max_y):
@@ -171,74 +173,202 @@ def kennard_decks(sheets):
     return decks
 
 
-def procedural_deck(rng, fonts, court):
-    """One deck with a consistent random style. `court` = J/Q/K artwork by (rank, suit)."""
-    font = rng.choice(fonts)
-    four = rng.random() < .12
-    rh = int(math.exp(rng.uniform(math.log(16), math.log(62))))     # rank height: small signs are the hard ones
-    rw = int(rh * rng.uniform(.45, .85))                # rank width
-    sh = int(rh * rng.uniform(.55, 1.0))                # suit height
-    sw = int(sh * rng.uniform(.75, 1.0))
-    gap = int(rng.uniform(2, 10))
-    cx = max(rw, sw) / 2 + rng.uniform(5, 16)
-    top = rng.uniform(8, 24)
-    pip_h = int(rng.uniform(34, 54))
-    inset = rng.uniform(-.03, .07)                       # pushes pips towards the middle
-    white = np.array([rng.uniform(228, 255) for _ in range(3)], np.float32)
-    frame = rng.random() < .5
-    french = rng.random() < .4                          # 1 V D R instead of A J Q K
-    four_corners = rng.random() < (.8 if french else .1)
-    full_art = rng.random() < (.7 if french else .15)    # court art up to the index, with a big suit beside it
-    shapes = random_suit_paths(rng)
-    names = [{"A": "1", "J": "V", "Q": "D", "K": "R"}.get(r, r) if french else r for r in RANKS]
-    if rng.random() < .1:
-        white *= np.array([rng.uniform(.6, .9), rng.uniform(.85, 1), 1], np.float32)  # yellowed
-    deck = []
-    for r, rank in enumerate(RANKS):
-        for s, suit in enumerate(SUITS):
-            color = ink(rng, suit, four)
-            img = np.ones((CARD_H, CARD_W, 3), np.float32) * white
-            if rank in "JQK":
-                art = court[(r, s)]
-                h, w = int(CARD_H * rng.uniform(.70, .80)), int(CARD_W * rng.uniform(.54, .66))
-                if full_art:
-                    h, w = int(CARD_H * rng.uniform(.86, .93)), int(CARD_W * rng.uniform(.80, .90))
-                y, x = y_art, x_art = (CARD_H - h) // 2, (CARD_W - w) // 2
-                img[y:y + h, x:x + w] = cv2.resize(art, (w, h), interpolation=cv2.INTER_AREA)
-                if frame:
-                    cv2.rectangle(img, (x, y), (x + w, y + h), color, 1, cv2.LINE_AA)
+# Where the pips are, in columns -1 0 1 and from the top row -1 to the bottom row 1.
+_SIX = [(x, y) for x in (-1, 1) for y in (-1, 0, 1)]
+_EIGHT = [(x, y) for x in (-1, 1) for y in (-1, -1 / 3, 1 / 3, 1)]
+LAYOUTS = {
+    "2": [[(0, -1), (0, 1)]], "3": [[(0, -1), (0, 0), (0, 1)]], "4": [[(-1, -1), (1, -1), (-1, 1), (1, 1)]],
+    "5": [[(-1, -1), (1, -1), (0, 0), (-1, 1), (1, 1)]], "6": [_SIX],
+    "7": [_SIX + [(0, -.5)], [(0, -1), (-1, -.5), (1, -.5), (0, 0), (-1, .5), (1, .5), (0, 1)]],
+    "8": [_SIX + [(0, -.5), (0, .5)], _EIGHT, [(x, y) for x in (-1, 1) for y in (-.67, 0, .67)] + [(0, -1), (0, 1)]],
+    "9": [_EIGHT + [(0, 0)], [(x, y) for x in (-1, 0, 1) for y in (-1, 0, 1)], _EIGHT + [(0, -.67)]],
+    "10": [_EIGHT + [(0, -.67), (0, .67)], _EIGHT + [(0, -.33), (0, .33)]],
+}
+
+
+def _abstract_art(rng, w, h):
+    """Something as busy and colourful as a court card that resembles no king, queen or jack in particular."""
+    inks = [(40, 40, 200), (40, 190, 235), (170, 80, 30), (30, 30, 30), (190, 215, 240), (70, 140, 60), (245, 245, 245)]
+    inks = [tuple(float(np.clip(v + rng.uniform(-40, 40), 0, 255)) for v in rng.choice(inks)) for _ in range(rng.randint(3, 7))]
+    img = np.ones((h, w, 3), np.uint8) * 245
+    for _ in range(rng.randint(15, 60)):
+        c, x, y, r = rng.choice(inks), rng.randint(0, w), rng.randint(0, h // 2 + 20), rng.randint(3, w // 3)
+        kind, t = rng.randrange(4), rng.choice((-1, 1, 2, 3))
+        if kind == 0:
+            cv2.ellipse(img, (x, y), (r, max(2, int(r * rng.uniform(.2, 1)))), rng.uniform(0, 180), 0, 360, c, t, cv2.LINE_AA)
+        elif kind == 1:
+            pts = np.array([(x + rng.randint(-r, r), y + rng.randint(-r, r)) for _ in range(rng.randint(3, 6))])
+            cv2.fillPoly(img, [pts], c, cv2.LINE_AA)
+        elif kind == 2:
+            for k in range(0, r, rng.randint(3, 8)):
+                cv2.line(img, (x + k, y), (x + k + rng.randint(-9, 9), y + r), c, 1, cv2.LINE_AA)
+        else:
+            cv2.circle(img, (x, y), max(2, r // 3), c, t, cv2.LINE_AA)
+    img[h - h // 2:] = img[:h // 2][::-1, ::-1]
+    return img.astype(np.float32)
+
+
+class Style:
+    """How one manufacturer prints cards. A card has a middle, the pips or a court, and the same index in its corners."""
+
+    def __init__(self, rng, fonts, court):
+        self.rng, self.court = rng, court                   # `court`: J/Q/K artwork by (rank, suit)
+        self.font, self.weight = rng.choice(fonts), rng.choice((0, 0, 0, 0, -1, 2, 4))
+        self.four_colors = rng.random() < .12
+        self.jumbo = rng.random() < .2                      # as many decks for poker and blackjack: a very large index
+        self.rh = int(math.exp(rng.uniform(math.log(16), math.log(62))))    # rank height: small signs are the hard ones
+        if self.jumbo:
+            self.rh = int(rng.uniform(56, 84))
+        self.rw = int(self.rh * rng.uniform(.42, .85 if rng.random() < .75 else 1.1))   # rank width
+        self.w10 = int(self.rw * rng.uniform(1.15, 1.9))
+        self.sh = int(self.rh * rng.uniform(.55, 1.0))      # suit height
+        self.sw = int(self.sh * rng.uniform(.75, 1.0))
+        self.gap = int(rng.uniform(2, 10))
+        self.cx = max(self.rw, self.sw) / 2 + rng.uniform(5, 16)
+        self.top = rng.uniform(8, 24)
+        self.pip_h = int(rng.uniform(22, 44) if self.jumbo else rng.uniform(25, 62))
+        self.pip_w = int(self.pip_h * rng.uniform(.75, 1.0))
+        self.column, self.row = rng.uniform(.16, .25), rng.uniform(.23, .38)    # of the outer pips, from the centre
+        if self.jumbo and rng.random() < .8:
+            self.column, self.row = rng.uniform(.1, .18), rng.uniform(.2, .34)
+        self.column = max(self.column, self.pip_w * 1.08 / CARD_W)
+        self.layouts = {r: rng.choice(o) if rng.random() < .35 else o[0] for r, o in LAYOUTS.items()}
+        self.upright = rng.random() < .04                   # even the lower pips
+        self.white = np.array([rng.uniform(228, 255) for _ in range(3)], np.float32)
+        if rng.random() < .1:
+            self.white *= np.array([rng.uniform(.6, .9), rng.uniform(.85, 1), 1], np.float32)   # yellowed
+        self.frame = rng.random() < .5                      # a line around the courts
+        self.box = rng.random() < .2                        # and one around the pips
+        # English, French, German, and letters nobody can know: there the reader has to learn to stay in doubt.
+        unknown = "A" + "".join(rng.sample("CEFGHLMNPSTUWXYZ", 3))
+        letters = rng.choices(("AJQK", "1VDR", "AVDR", "ABDK", unknown), (.38, .24, .1, .22, .06))[0]
+        french = letters in ("1VDR", "AVDR")
+        self.four_corners = rng.random() < (.8 if french else .1)
+        self.full_art = rng.random() < (.7 if french else .15)  # court art up to the index, with a big suit beside it
+        self.court_pips = rng.random() < .85
+        self.foreign_art = rng.random()                     # from the artwork of the free deck to something else
+        self.shapes = random_suit_paths(rng)
+        self.names = [dict(zip("AJQK", letters)).get(r, r) for r in RANKS]
+        self.colors = [ink(rng, suit, self.four_colors) for suit in SUITS]
+
+    def _suit(self, suit, w, h):
+        return suit_mask(SUITS[suit], int(w), int(h), self.shapes)
+
+    def _art(self, suit, w, h):
+        """Artwork for a court card. Which one it is says nothing about the rank: every manufacturer has its own."""
+        rng = self.rng
+        if self.foreign_art > .6:
+            return _abstract_art(rng, w, h)
+        art = self.court[(rng.randint(10, 12), rng.randrange(4))].copy()
+        art[:56, :34] = art[-56:, -34:] = 250               # the suit signs of the free deck
+        if self.foreign_art > .3:
+            art = art[..., rng.sample(range(3), 3)]
+        if rng.random() < .5:
+            art = art[:, ::-1]
+        return cv2.resize(art, (w, h), interpolation=cv2.INTER_AREA)
+
+    def _ornate_ace(self, img, suit):
+        """The ace of spades is where manufacturers show off."""
+        rng, color, white = self.rng, self.colors[suit], tuple(map(float, self.white))
+        k = rng.uniform(1.8, 4.2)
+        h, w = min(int(self.pip_h * k), 210), min(int(self.pip_w * k), 160)
+        x, y = CARD_W / 2, CARD_H / 2
+        paint(img, self._suit(suit, w, h), x, y, color)
+        for inner in ([rng.uniform(.5, .85)] if rng.random() < .6 else []):
+            paint(img, self._suit(suit, w * inner, h * inner), x, y, white)
+            paint(img, self._suit(suit, w * inner * rng.uniform(.6, .95), h * inner * rng.uniform(.6, .95)), x, y, color)
+        for _ in range(rng.randint(0, 12)):
+            p = [(int(x + rng.gauss(0, w * .2)), int(y + rng.gauss(0, h * .18))) for _ in range(2)]
+            c = white if rng.random() < .8 else tuple(rng.uniform(0, 255) for _ in range(3))
+            if rng.random() < .5:
+                cv2.ellipse(img, p[0], (rng.randint(2, 18), rng.randint(2, 12)), rng.uniform(0, 180), 0, 360, c, rng.choice((-1, 1, 2)), cv2.LINE_AA)
             else:
-                scale = rng.uniform(1.0, 2.6) if rank == "A" else 1
-                m = suit_mask(suit, int(pip_h * .82 * scale), int(pip_h * scale), shapes)
-                for px, py in PIPS[rank]:
-                    y = inset + py * (1 - 2 * inset)
-                    paint(img, m if py <= .5 else m[::-1], (.5 + (px - .5) * .9) * CARD_W, y * CARD_H, color)
-            w10 = int(rw * (rng.uniform(1.15, 1.6) if rank == "10" else 1))
-            rm, sm = glyph_mask(names[r], font, w10, rh), suit_mask(suit, sw, sh, shapes)
-            c = max(cx, w10 / 2 + 3)
-            for _ in range(2):
-                if full_art and rank in "JQK":
-                    edge, low = c + max(w10, sw) / 2 + 3, top + rh + gap + sh + 3
-                    for x in (0, CARD_W - edge) if four_corners else (0,):
-                        cv2.rectangle(img, (int(x), 0), (int(x + edge), int(low)), tuple(map(float, white)), -1)
-                    paint(img, suit_mask(suit, int(pip_h * .9), int(pip_h * 1.1), shapes), edge + pip_h * .5, top + pip_h * .6, color)
-                    if frame:
-                        cv2.rectangle(img, (x_art, y_art), (CARD_W - x_art, CARD_H - y_art), color, 1, cv2.LINE_AA)
-                for x in (c, CARD_W - c) if four_corners else (c,):
-                    paint(img, rm, x, top + rh / 2, color)
-                    paint(img, sm, x, top + rh + gap + sh / 2, color)
-                img = img[::-1, ::-1].copy()
-            total = rh + gap + sh
-            deck.append(Face(img.astype(np.uint8), (c, top + total / 2, max(w10, sw) / 2, total / 2), r, s, four_corners))
-    return deck
+                cv2.line(img, p[0], p[1], c, rng.randint(1, 2), cv2.LINE_AA)
+
+    def middle(self, rank, suit):
+        """A card without its index: float BGR, CARD_H x CARD_W."""
+        rng, color = self.rng, self.colors[suit]
+        img = np.ones((CARD_H, CARD_W, 3), np.float32) * self.white
+        name = RANKS[rank]
+        if name in "JQK":
+            h, w = int(CARD_H * rng.uniform(.70, .80)), int(CARD_W * rng.uniform(.54, .66))
+            if self.full_art:
+                h, w = int(CARD_H * rng.uniform(.86, .93)), int(CARD_W * rng.uniform(.80, .90))
+            y, x = (CARD_H - h) // 2, (CARD_W - w) // 2
+            img[y:y + h, x:x + w] = self._art(suit, w, h)
+            if self.full_art or self.jumbo:                 # room for the index
+                edge = max(self.cx, self.w10 / 2 + 3) + max(self.rw, self.sw) / 2 + 3
+                low = self.top + self.rh + self.gap + self.sh + 3
+                for corner in (img, img[::-1, ::-1]) + ((img[:, ::-1], img[::-1]) if self.four_corners else ()):
+                    corner[:int(low), :int(edge)] = self.white
+                x, y = max(x, int(edge)), max(y, 4)
+            if self.court_pips:
+                pw, ph = self.pip_w * rng.uniform(.75, 1.1), self.pip_h * rng.uniform(.75, 1.1)
+                px, py = x + pw * rng.uniform(.5, .75), y + ph * rng.uniform(.5, .8)
+                pad = rng.uniform(1, 6) if rng.random() < .7 else 0
+                if pad:
+                    paint_twice(img, np.full((int(ph + 2 * pad), int(pw + 2 * pad)), 255, np.uint8), px, py, self.white)
+                paint_twice(img, self._suit(suit, pw, ph), px, py, color)
+            if self.frame:
+                y, x = (CARD_H - h) // 2, (CARD_W - w) // 2
+                cv2.rectangle(img, (x, y), (x + w, y + h), color, 1, cv2.LINE_AA)
+            return img
+        if self.box:
+            edge = int(max(self.cx, self.pip_w * .3) * 2)
+            cv2.rectangle(img, (edge, 12), (CARD_W - edge, CARD_H - 12), color if rng.random() < .4 else self.colors[2 if self.four_colors else 0], 1, cv2.LINE_AA)
+        if name == "A":
+            if rng.random() < (.5 if SUITS[suit] == "S" else .08):
+                self._ornate_ace(img, suit)
+            else:
+                k = rng.uniform(1, 2.6)
+                paint(img, self._suit(suit, self.pip_w * k, self.pip_h * k), CARD_W / 2, CARD_H / 2, color)
+            for _ in range(rng.choice((0, 0, 0, 1, 1, 2, 3)) if SUITS[suit] == "S" else rng.random() < .15):     # who made it
+                text = "".join(rng.choice("abcdefgilmnoprstuABCDEFMP 0123456789") for _ in range(rng.randint(3, 16)))
+                letters = np.zeros((CARD_H, CARD_W), np.uint8)
+                cv2.putText(letters, text, (rng.randint(45, 100), rng.randint(225, 300)), rng.choice((0, 2, 3)), rng.uniform(.3, .8), 255, 1, cv2.LINE_AA)
+                paint(img, letters if rng.random() < .6 else letters[::-1, ::-1], CARD_W / 2, CARD_H / 2, color)
+            return img
+        pip = self._suit(suit, self.pip_w, self.pip_h)
+        for x, y in self.layouts[name]:
+            down = y > .01 and not self.upright
+            paint(img, pip[::-1] if down else pip, (.5 + x * self.column) * CARD_W, (.5 + y * self.row) * CARD_H, color)
+        return img
+
+    def add_index(self, img, rank, suit):
+        """Prints the index of a card into the corners. Returns where the top left one is: centre and half extents."""
+        w = self.w10 if RANKS[rank] == "10" else self.rw
+        glyph, sign = glyph_mask(self.names[rank], self.font, w, self.rh, self.weight), self._suit(suit, self.sw, self.sh)
+        c, color = max(self.cx, w / 2 + 3), self.colors[suit]
+        for x in (c, CARD_W - c) if self.four_corners else (c,):
+            paint_twice(img, glyph, x, self.top + self.rh / 2, color)
+            paint_twice(img, sign, x, self.top + self.rh + self.gap + self.sh / 2, color)
+        total = self.rh + self.gap + self.sh
+        return c, self.top + total / 2, max(w, self.sw) / 2, total / 2
+
+    def face(self, rank, suit):
+        img = self.middle(rank, suit)
+        index = self.add_index(img, rank, suit)
+        return Face(img.astype(np.uint8), index, rank, suit, self.four_corners)
+
+
+def procedural_deck(rng, fonts, court):
+    """One deck with a consistent random style."""
+    style = Style(rng, fonts, court)
+    return [style.face(r, s) for r in range(13) for s in range(4)]
+
+
+def court_art(free_deck):
+    return {(f.rank, f.suit): f.image[42:-42, 48:-48].astype(np.float32) for f in free_deck if f.rank >= 10}
+
+
+def new_decks(assets, font_dir, seed, font_filter=lambda i: True):
+    """Endlessly many decks, each in a style of its own."""
+    rng, court = random.Random(seed), court_art(kennard_decks(assets)[0])
+    fonts = [p for i, p in enumerate(sorted(glob.glob(os.path.join(font_dir, "*.ttf")))) if font_filter(i)]
+    while True:
+        yield procedural_deck(rng, fonts, court)
 
 
 def load_decks(assets, font_dir, n_procedural, seed, font_filter=lambda i: True):
-    rng = random.Random(seed)
-    base = kennard_decks(assets)
-    court = {}
-    for f in base[0]:
-        if f.rank >= 10:
-            court[(f.rank, f.suit)] = f.image[42:-42, 48:-48].astype(np.float32)
-    fonts = [p for i, p in enumerate(sorted(glob.glob(os.path.join(font_dir, "*.ttf")))) if font_filter(i)]
-    return base + [procedural_deck(rng, fonts, court) for _ in range(n_procedural)]
+    """The four free decks, and some with styles of their own."""
+    return kennard_decks(assets) + list(itertools.islice(new_decks(assets, font_dir, seed, font_filter), n_procedural))

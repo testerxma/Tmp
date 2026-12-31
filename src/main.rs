@@ -11,7 +11,11 @@ use clap::{Args, Parser, Subcommand};
 use cardeye::CardEye;
 use cardeye::capture::{Capture, CaptureOptions, Frame, Source};
 use cardeye::config::Config;
+use cardeye::deck::DeckCheck;
+use cardeye::detector::{Care, Detector};
 use cardeye::draw::annotate;
+use cardeye::event::Event;
+use cardeye::tracker::Change;
 
 /// Reads playing cards from a camera, a live stream or a recording.
 #[derive(Parser)]
@@ -25,6 +29,8 @@ struct Cli {
 enum Task {
     /// Follow a table and write one JSON line for every change
     Run(Run),
+    /// Check camera, light and deck: show each of the 52 cards once, and see which ones are not read right
+    Deck(Watch),
     /// Read single photos, to check the deck, the light and the camera distance
     Image {
         #[arg(required = true)]
@@ -42,6 +48,19 @@ enum Task {
 #[derive(Args)]
 struct Run {
     #[command(flatten)]
+    watch: Watch,
+    /// Write the events here instead of the standard output
+    #[arg(long)]
+    output: Option<PathBuf>,
+    /// Save a video with the readings drawn on it
+    #[arg(long)]
+    annotate: Option<PathBuf>,
+}
+
+/// What to watch, and how.
+#[derive(Args)]
+struct Watch {
+    #[command(flatten)]
     source: SourceArgs,
     /// Settings: zones, region, speed, thresholds
     #[arg(long)]
@@ -49,12 +68,9 @@ struct Run {
     /// Resolution to ask of the camera, e.g. 1920x1080
     #[arg(long, requires = "camera")]
     camera_size: Option<String>,
-    /// Write the events here instead of the standard output
+    /// Save the video that was read, with nothing drawn on it
     #[arg(long)]
-    output: Option<PathBuf>,
-    /// Save a video with the readings drawn on it
-    #[arg(long)]
-    annotate: Option<PathBuf>,
+    record: Option<PathBuf>,
     /// Show the video with the readings drawn on it in a window (needs ffplay)
     #[arg(long)]
     preview: bool,
@@ -77,6 +93,7 @@ struct SourceArgs {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Task::Run(args) => run(args),
+        Task::Deck(args) => deck(args),
         Task::Image { files, config, width } => image(files, config, width),
         Task::Devices => devices(),
     }
@@ -87,6 +104,38 @@ fn load(config: Option<PathBuf>) -> Result<Config> {
 }
 
 fn run(args: Run) -> Result<()> {
+    let mut out: Box<dyn Write> = match &args.output {
+        Some(path) => {
+            Box::new(BufWriter::new(File::create(path).with_context(|| format!("cannot write {}", path.display()))?))
+        }
+        None => Box::new(std::io::stdout().lock()),
+    };
+    watch(args.watch, args.annotate, |event, _| {
+        serde_json::to_writer(&mut out, &event)?;
+        writeln!(out)?;
+        out.flush()?;
+        Ok(true)
+    })
+}
+
+fn deck(args: Watch) -> Result<()> {
+    println!("Show each of the 52 cards once, one after the other or several together. Ctrl+C ends the check.");
+    let (mut check, mut height) = (DeckCheck::default(), 0);
+    watch(args, None, |event, frame| {
+        check.take(event);
+        height = frame.height;
+        if matches!(event.event, Change::CardAdded | Change::CardUnclear | Change::CardCorrected) {
+            let doubt = if event.event == Change::CardUnclear { "?" } else { "" };
+            println!("{:>4}{doubt:1}  {} of 52", event.card.to_string(), check.count());
+        }
+        Ok(check.count() < 52)
+    })?;
+    println!("\n{}", check.report(height));
+    Ok(())
+}
+
+/// Follows a video until it ends, the user stops it, or `each` returns false for an event.
+fn watch(args: Watch, annotated: Option<PathBuf>, mut each: impl FnMut(&Event, &Frame) -> Result<bool>) -> Result<()> {
     let config = load(args.config)?;
     let source = match (args.source.camera, args.source.stream, args.source.file) {
         (Some(name), _, _) => Source::Camera(name),
@@ -95,12 +144,6 @@ fn run(args: Run) -> Result<()> {
         _ => unreachable!("clap requires one of them"),
     };
     let live = !matches!(source, Source::File(_));
-    let mut out: Box<dyn Write> = match &args.output {
-        Some(path) => {
-            Box::new(BufWriter::new(File::create(path).with_context(|| format!("cannot write {}", path.display()))?))
-        }
-        None => Box::new(std::io::stdout().lock()),
-    };
     let options = CaptureOptions { width: config.width, fps: config.fps, camera_size: args.camera_size };
     let mut frames = Capture::open(source, options)?;
     // Without this a stopped program leaves ffmpeg running, which keeps the camera or the port.
@@ -112,37 +155,40 @@ fn run(args: Run) -> Result<()> {
         stop();
     })?;
     let mut eye = CardEye::new(config)?;
-    let mut sinks: Vec<VideoSink> = vec![];
-    let (mut count, mut busy) = (0u32, Duration::ZERO);
+    let (mut plain, mut drawn): (Vec<VideoSink>, Vec<VideoSink>) = (vec![], vec![]);
+    let (mut count, mut busy, mut more) = (0u32, Duration::ZERO, true);
 
-    while let Some(mut frame) = frames.next_frame()? {
+    while more && let Some(mut frame) = frames.next_frame()? {
         let started = Instant::now();
-        for event in eye.process(&frame)? {
-            serde_json::to_writer(&mut out, &event)?;
-            writeln!(out)?;
-            out.flush()?;
-        }
+        let events = eye.process(&frame)?;
         busy += started.elapsed();
+        for event in &events {
+            more &= each(event, &frame)?;
+        }
         count += 1;
         if count == 50 && live {
             report_speed(busy / count, eye.config().fps);
         }
         if count == 1 {
-            if let Some(path) = &args.annotate {
-                sinks.push(VideoSink::file(path, &frame, eye.config().fps, live)?);
+            if let Some(path) = &args.record {
+                plain.push(VideoSink::file(path, &frame, eye.config().fps, live)?);
+            }
+            if let Some(path) = &annotated {
+                drawn.push(VideoSink::file(path, &frame, eye.config().fps, live)?);
             }
             if args.preview {
-                sinks.push(VideoSink::window(&frame, eye.config().fps)?);
+                drawn.push(VideoSink::window(&frame, eye.config().fps)?);
             }
         }
-        if !sinks.is_empty() {
+        // Closing the preview window must not stop the reading.
+        plain.retain_mut(|sink| sink.write(&frame));
+        if !drawn.is_empty() {
             annotate(&mut frame, &eye.config().zones, eye.seen(), &eye.cards());
-            // Closing the preview window must not stop the reading.
-            sinks.retain_mut(|sink| sink.write(&frame));
+            drawn.retain_mut(|sink| sink.write(&frame));
         }
     }
     eprintln!("cardeye: {count} frames read, {:.0} ms each", busy.as_secs_f64() * 1000.0 / count.max(1) as f64);
-    sinks.into_iter().try_for_each(VideoSink::finish)
+    plain.into_iter().chain(drawn).try_for_each(VideoSink::finish)
 }
 
 fn report_speed(each: Duration, fps: f32) {
@@ -158,12 +204,13 @@ fn report_speed(each: Duration, fps: f32) {
 fn image(files: Vec<PathBuf>, config: Option<PathBuf>, width: Option<u32>) -> Result<()> {
     let mut config = load(config)?;
     config.width = width.unwrap_or(config.width);
-    let mut detector = cardeye::detector::Detector::new(config.min_confidence)?;
+    let mut detector = Detector::new(config.min_confidence, config.search_width)?;
     let angles: Vec<f32> = (0..12).map(|i| i as f32 * 30.0).collect();
     for path in files {
         let options = CaptureOptions { width: config.width, fps: 25.0, camera_size: None };
         let frame = Capture::open(Source::File(path.clone()), options)?.next_frame()?.context("empty picture")?;
-        let mut cards = detector.detect(&frame, config.region, &angles, |_| false, &mut Default::default())?;
+        let care = Care { angles: &angles, cards: 1000 };
+        let mut cards = detector.detect(&frame, config.region, care, |_| false, &mut Default::default())?;
         cards.sort_by(|a, b| a.x.total_cmp(&b.x));
         let cards: Vec<_> = cards
             .iter()

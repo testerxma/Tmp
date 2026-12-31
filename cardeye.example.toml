@@ -1,7 +1,8 @@
 # Settings for `cardeye run --config`. Every line is optional; these are the defaults.
 # Positions are fractions of the picture: 0,0 is the top left and 1,1 the bottom right.
 
-width = 1280            # width at which pictures are analysed; cards should come out 100 to 300 pixels tall
+width = 1920            # wider pictures are made this wide; cards should come out at least 100 pixels tall
+search_width = 960      # cards are looked for in a smaller picture, about this wide; 1920 finds cards half as tall, but takes four times as long
 fps = 10.0              # frames analysed per second
 min_confidence = 0.4    # how clearly a card corner must be there; raise it if other things are taken for cards
 region = [0.0, 0.0, 1.0, 1.0]   # part of the picture to look at: x, y, width, height. Smaller is faster

@@ -1,6 +1,7 @@
-"""Corner detector: a small U-Net that runs at any resolution divisible by 16.
+"""The three networks.
 
-Output, one cell per 4x4 pixels, 22 channels:
+CornerNet finds and reads the index in the corners of cards: a small U-Net that runs at any resolution
+divisible by 16. Output, one cell per 4x4 pixels, 22 channels:
   0       heatmap logit: an index (rank + suit corner) is centred here
   1..2    sub-cell offset of that centre, in cells
   3..4    vector from the index to the centre of its card, in units of 64 px
@@ -50,6 +51,48 @@ class CornerNet(nn.Module):
         return self.head(self.d4(s4 + self.up(self.up8(d8))))
 
 
+PIPS_W, PIPS_H = 112, 160
+
+
+class PipNet(nn.Module):
+    """Reads a whole card, upright or upside down, from a view of PIPS_W x PIPS_H.
+
+    Output: 13 rank logits, 4 suit logits, and one for there being a card in this position at all.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.body = nn.Sequential(conv(3, 16, 3, 2), conv(16, 32, 3, 2), Res(32), conv(32, 64, 3, 2), Res(64), Res(64),
+                                  conv(64, 128, 3, 2), Res(128), conv(128, 24, 1))
+        self.head = nn.Sequential(nn.Flatten(), nn.Linear(24 * (PIPS_H // 16) * (PIPS_W // 16), 128), nn.ReLU(inplace=True),
+                                  nn.Dropout(.2), nn.Linear(128, 18))
+
+    def forward(self, x):
+        return self.head(self.body(x))
+
+
+INDEX_W, INDEX_H = 80, 112
+
+
+class IndexNet(nn.Module):
+    """Reads one index, upright in the middle of a view of INDEX_W x INDEX_H. Output: 13 rank logits and 4 suit logits."""
+
+    def __init__(self):
+        super().__init__()
+        self.body = nn.Sequential(conv(3, 16, 3, 2), conv(16, 32, 3, 2), Res(32), conv(32, 64, 3, 2), Res(64), Res(64),
+                                  conv(64, 96, 3, 2), Res(96))
+        self.head = nn.Sequential(nn.Flatten(), nn.Linear(96 * (INDEX_H // 16) * (INDEX_W // 16), 128), nn.ReLU(inplace=True),
+                                  nn.Dropout(.2), nn.Linear(128, 17))
+
+    def forward(self, x):
+        return self.head(self.body(x))
+
+
 def to_input(images):
     """uint8 NHWC BGR -> normalised NCHW RGB."""
     return (images.permute(0, 3, 1, 2).flip(1).float() - 128) / 64
+
+
+def autocast():
+    """16-bit floats, but only on processors that compute with them. Elsewhere they take four times longer."""
+    return torch.autocast("cpu", torch.bfloat16, enabled=torch.cpu._is_avx512_bf16_supported())

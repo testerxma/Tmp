@@ -4,9 +4,9 @@
 //! misreads some of those. So the surroundings of a card are cut out, brought to the size the
 //! network reads best and turned several ways. What most of these views agree on is hardly ever wrong.
 
-use crate::capture::Frame;
-use crate::card::Card;
-use crate::decode::{Corner, Detection, PADDING};
+use crate::decode::{Corner, Detection};
+use crate::reading::Reading;
+use crate::view::View;
 
 /// Side of a view, in pixels.
 pub const SIDE: usize = 416;
@@ -19,86 +19,22 @@ const MIN_VIEWS: f32 = 0.5;
 
 /// How long a spot where nothing was found is left alone.
 const DISMISS_SECS: f64 = 0.5;
+/// How long a card may have to wait for its turn.
+const WAIT_SECS: f64 = 5.0;
+/// After this many looks at a card that is still not read for certain there is a pause before the next one.
+const TRIES: u32 = 15;
+const REST_SECS: f64 = 0.5;
 
-/// A square piece of the picture around one card, scaled and turned.
-pub struct View {
-    center: (f32, f32),
-    /// Where one pixel to the right in the view leads in the picture.
-    right: (f32, f32),
+/// The surroundings of `card`, turned by `angle` degrees.
+pub fn view(card: &Detection, angle: f32) -> View {
+    let scale = card.size.max(1.0) / CARD;
+    let (sin, cos) = angle.to_radians().sin_cos();
+    View { center: (card.x, card.y), right: (scale * cos, scale * sin), width: SIDE, height: SIDE }
 }
 
-impl View {
-    /// `angle` is in degrees.
-    pub fn new(card: &Detection, angle: f32) -> Self {
-        let scale = card.size.max(1.0) / CARD;
-        let (sin, cos) = angle.to_radians().sin_cos();
-        Self { center: (card.x, card.y), right: (scale * cos, scale * sin) }
-    }
-
-    pub fn vector_to_frame(&self, (x, y): (f32, f32)) -> (f32, f32) {
-        (x * self.right.0 - y * self.right.1, x * self.right.1 + y * self.right.0)
-    }
-
-    pub fn to_frame(&self, (x, y): (f32, f32)) -> (f32, f32) {
-        let middle = SIDE as f32 / 2.0;
-        let (x, y) = self.vector_to_frame((x - middle, y - middle));
-        (self.center.0 + x, self.center.1 + y)
-    }
-
-    pub fn corner_to_frame(&self, c: Corner) -> Corner {
-        let (x, y) = self.to_frame((c.x, c.y));
-        Corner { x, y, to_center: self.vector_to_frame(c.to_center), ..c }
-    }
-
-    /// Fills `input` with this view, one plane per colour. Outside `region`
-    /// (x, y, width, height in pixels) there is nothing to see.
-    pub fn cut(&self, input: &mut Vec<f32>, frame: &Frame, region: [usize; 4]) {
-        // Where the picture is made smaller, several of its pixels go into one.
-        let samples = self.right.0.hypot(self.right.1).ceil().max(1.0) as usize;
-        let share = 1.0 / (samples * samples) as f32;
-        let part = |k: usize| (k as f32 + 0.5) / samples as f32;
-        let within: Vec<_> =
-            (0..samples * samples).map(|i| self.vector_to_frame((part(i % samples), part(i / samples)))).collect();
-        input.clear();
-        input.resize(3 * SIDE * SIDE, 0.0);
-        let (red, rest) = input.split_at_mut(SIDE * SIDE);
-        let (green, blue) = rest.split_at_mut(SIDE * SIDE);
-        for row in 0..SIDE {
-            let start = self.to_frame((0.0, row as f32));
-            let line = row * SIDE..(row + 1) * SIDE;
-            let pixels = red[line.clone()].iter_mut().zip(&mut green[line.clone()]).zip(&mut blue[line]);
-            for (col, ((r, g), b)) in pixels.enumerate() {
-                let (x, y) = (start.0 + col as f32 * self.right.0, start.1 + col as f32 * self.right.1);
-                for (dx, dy) in &within {
-                    let color = sample(frame, region, (x + dx, y + dy));
-                    *r += color[0] * share;
-                    *g += color[1] * share;
-                    *b += color[2] * share;
-                }
-            }
-        }
-    }
-}
-
-/// Colour at a point, blended from the four pixels around it.
-#[inline]
-fn sample(frame: &Frame, [left, top, width, height]: [usize; 4], (x, y): (f32, f32)) -> [f32; 3] {
-    let (x, y) = (x - left as f32, y - top as f32);
-    if !(x >= 0.0 && y >= 0.0 && x < width as f32 && y < height as f32) {
-        return [PADDING; 3];
-    }
-    let (x, y) = ((x - 0.5).clamp(0.0, (width - 1) as f32), (y - 0.5).clamp(0.0, (height - 1) as f32));
-    // `as i32` is much faster than `as usize`.
-    let (col, row) = (x as i32 as usize, y as i32 as usize);
-    let (fx, fy) = (x - col as f32, y - row as f32);
-    let (right, down) = (if col + 1 < width { 3 } else { 0 }, if row + 1 < height { frame.width * 3 } else { 0 });
-    let first = ((top + row) * frame.width + left + col) * 3;
-    let upper = &frame.rgb[first..first + right + 3];
-    let lower = &frame.rgb[first + down..first + down + right + 3];
-    std::array::from_fn(|c| {
-        let blend = |line: &[u8]| line[c] as f32 * (1.0 - fx) + line[right + c] as f32 * fx;
-        blend(upper) * (1.0 - fy) + blend(lower) * fy
-    })
+pub fn corner_to_frame(view: &View, c: Corner) -> Corner {
+    let ((x, y), to_center) = (view.to_frame((c.x, c.y)), view.vector_to_frame(c.to_center));
+    Corner { x, y, to_center, ..c }
 }
 
 /// Whether the views of `card` show the index at `(x, y)` whole.
@@ -111,22 +47,57 @@ pub fn same_view(a: &Detection, b: &Detection) -> bool {
     (a.x - b.x).hypot(a.y - b.y) < 0.1 * a.size && (0.8..1.25).contains(&(b.size / a.size))
 }
 
-/// Spots that looked like a card in the whole picture, but not from close by. Artwork does that,
-/// in every frame, and need not be looked at each time.
+/// The spots that were looked at lately.
 #[derive(Default)]
-pub struct Dismissed(Vec<(Detection, f64)>);
+pub struct Memory(Vec<Look>);
 
-impl Dismissed {
-    pub fn add(&mut self, spot: Detection, time: f64) {
-        self.0.push((spot, time));
+struct Look {
+    spot: Detection,
+    time: f64,
+    /// Whether there was a card.
+    found: bool,
+    /// How often this card has been looked at here.
+    times: u32,
+}
+
+impl Look {
+    /// Whether this was a look at `d`: the same value at the same place.
+    fn shows(&self, d: &Detection) -> bool {
+        self.spot.card == d.card && same_view(&self.spot, d)
+    }
+}
+
+impl Memory {
+    pub fn add(&mut self, spot: Detection, time: f64, found: bool) {
+        let times = 1 + self.before(&spot).map_or(0, |l| l.times);
+        self.0.retain(|l| !l.shows(&spot));
+        self.0.push(Look { spot, time, found, times });
     }
 
-    pub fn contains(&self, d: &Detection) -> bool {
-        self.0.iter().any(|(spot, _)| spot.card == d.card && same_view(spot, d))
+    fn before(&self, d: &Detection) -> Option<&Look> {
+        self.0.iter().find(|l| l.shows(d))
+    }
+
+    /// Whether this looked like a card before, but not from close by. Artwork does that,
+    /// in every frame, and need not be looked at each time.
+    pub fn is_nothing(&self, d: &Detection) -> bool {
+        self.before(d).is_some_and(|l| !l.found)
+    }
+
+    /// The cards to look at if there is only time for `most` of them: first those that had to wait longest.
+    /// Those that could not be read in many tries get a rest in between.
+    pub fn choose(&self, cards: &[Detection], most: usize, now: f64) -> Vec<Detection> {
+        let last_look = |d: &Detection| {
+            self.0.iter().filter(|l| same_view(&l.spot, d)).map(|l| l.time).fold(f64::NEG_INFINITY, f64::max)
+        };
+        let rests = |d: &&Detection| self.before(d).is_some_and(|l| l.times >= TRIES && now - l.time < REST_SECS);
+        let mut waiting: Vec<_> = cards.iter().filter(|d| !rests(d)).map(|d| (last_look(d), d)).collect();
+        waiting.sort_by(|a, b| a.0.total_cmp(&b.0));
+        waiting.into_iter().take(most).map(|(_, d)| d.clone()).collect()
     }
 
     pub fn forget_old(&mut self, now: f64) {
-        self.0.retain(|(_, time)| now - time < DISMISS_SECS);
+        self.0.retain(|l| now - l.time < if l.found { WAIT_SECS } else { DISMISS_SECS });
     }
 }
 
@@ -151,16 +122,8 @@ pub fn agree(views: Vec<Vec<Corner>>, near: f32) -> Vec<Corner> {
 
 fn average(readings: &[Corner]) -> Corner {
     let mean = |f: fn(&Corner) -> f32| readings.iter().map(f).sum::<f32>() / readings.len() as f32;
-    let votes = |card: Card| readings.iter().filter(|c| c.card == card).map(|c| c.confidence).sum::<f32>();
-    let best = readings.iter().map(|c| c.card).max_by(|a, b| votes(*a).total_cmp(&votes(*b)));
-    let card = best.expect("a group has members");
-    Corner {
-        card,
-        x: mean(|c| c.x),
-        y: mean(|c| c.y),
-        to_center: (mean(|c| c.to_center.0), mean(|c| c.to_center.1)),
-        confidence: votes(card) / readings.len() as f32,
-    }
+    let reading = Reading::mean(&readings.iter().map(|c| (c.reading, 1.0)).collect::<Vec<_>>());
+    Corner::new(reading, (mean(|c| c.x), mean(|c| c.y)), (mean(|c| c.to_center.0), mean(|c| c.to_center.1)))
 }
 
 #[cfg(test)]
@@ -168,56 +131,26 @@ mod tests {
     use super::*;
 
     fn detection(x: f32, y: f32, size: f32) -> Detection {
-        Detection { card: "7S".parse().unwrap(), x, y, size, confidence: 0.5, corners: vec![] }
-    }
-
-    fn close(a: (f32, f32), b: (f32, f32)) -> bool {
-        (a.0 - b.0).hypot(a.1 - b.1) < 0.01
+        Detection::new(Reading::of("7S".parse().unwrap(), 0.5), (x, y), size, vec![])
     }
 
     #[test]
     fn a_view_shows_the_card_in_its_middle_at_the_best_size() {
-        let v = View::new(&detection(300.0, 200.0, 160.0), 90.0);
+        let close = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1) < 0.01;
+        let v = view(&detection(300.0, 200.0, 160.0), 90.0);
         let middle = SIDE as f32 / 2.0;
         assert!(close(v.to_frame((middle, middle)), (300.0, 200.0)));
         // Half the size of the card is 80 pixels in the picture. Turned by a quarter.
         let edge = v.to_frame((middle + CARD / 2.0, middle));
         assert!(close(edge, (300.0, 280.0)), "{edge:?}");
-        let vector = v.vector_to_frame((CARD, 0.0));
-        assert!(close(vector, (0.0, 160.0)), "{vector:?}");
-    }
-
-    /// Black, but for a white square of 10 pixels around (50, 30).
-    fn picture() -> Frame {
-        let white = |x: i32, y: i32| (45..55).contains(&x) && (25..35).contains(&y);
-        let rgb = (0..60 * 100).flat_map(|i| [if white(i % 100, i / 100) { 255 } else { 0 }; 3]).collect();
-        Frame { width: 100, height: 60, rgb, time: 0.0 }
-    }
-
-    #[test]
-    fn a_view_is_cut_out_of_the_picture() {
-        for (size, angle) in [(CARD / 4.0, 0.0), (CARD / 4.0, 90.0), (CARD * 2.0, 0.0)] {
-            let v = View::new(&detection(50.0, 30.0, size), angle);
-            let mut input = vec![];
-            v.cut(&mut input, &picture(), [0, 0, 100, 60]);
-            assert_eq!(input.len(), 3 * SIDE * SIDE);
-            let at = |dx: f32| input[SIDE / 2 * SIDE + (SIDE as f32 / 2.0 + dx * CARD / size) as usize];
-            assert_eq!(at(3.0), 255.0, "inside the square, card size {size}");
-            assert_eq!(at(8.0), 0.0, "beside the square, card size {size}");
-        }
-    }
-
-    #[test]
-    fn nothing_outside_the_region_is_seen() {
-        let v = View::new(&detection(50.0, 30.0, CARD), 0.0);
-        let mut input = vec![];
-        v.cut(&mut input, &picture(), [50, 0, 50, 60]);
-        let middle = SIDE / 2 * SIDE + SIDE / 2;
-        assert_eq!((input[middle - 2], input[middle + 2]), (PADDING, 255.0));
+        let mut c = corner("7S", middle, 1.0);
+        (c.y, c.to_center) = (middle, (CARD, 0.0));
+        let c = corner_to_frame(&v, c);
+        assert!(close((c.x, c.y), (300.0, 200.0)) && close(c.to_center, (0.0, 160.0)), "{c:?}");
     }
 
     fn corner(card: &str, x: f32, confidence: f32) -> Corner {
-        Corner { card: card.parse().unwrap(), x, y: 10.0, to_center: (30.0, 40.0), confidence }
+        Corner::new(Reading::of(card.parse().unwrap(), confidence), (x, 10.0), (30.0, 40.0))
     }
 
     #[test]
@@ -229,7 +162,7 @@ mod tests {
         assert_eq!(found[0].card, "AC".parse().unwrap());
         assert!((found[0].x - 11.0).abs() < 0.01);
         assert_eq!(found[0].to_center, (30.0, 40.0));
-        assert!((found[0].confidence - 1.7 / 3.0).abs() < 0.01, "one view disagrees: {}", found[0].confidence);
+        assert!((found[0].confidence - 1.7 / 3.0).abs() < 0.03, "one view disagrees: {}", found[0].confidence);
     }
 
     #[test]
@@ -255,14 +188,50 @@ mod tests {
 
     #[test]
     fn a_spot_where_nothing_was_found_is_left_alone_for_a_while() {
-        let mut dismissed = Dismissed::default();
+        let mut memory = Memory::default();
         let spot = detection(100.0, 100.0, 200.0);
-        dismissed.add(spot.clone(), 10.0);
-        dismissed.forget_old(10.4);
-        assert!(dismissed.contains(&detection(104.0, 100.0, 210.0)));
-        assert!(!dismissed.contains(&detection(150.0, 100.0, 200.0)), "another place");
-        assert!(!dismissed.contains(&Detection { card: "7C".parse().unwrap(), ..spot.clone() }), "another value");
-        dismissed.forget_old(10.6);
-        assert!(!dismissed.contains(&spot), "a card may have been laid there since");
+        memory.add(spot.clone(), 10.0, false);
+        memory.forget_old(10.4);
+        assert!(memory.is_nothing(&detection(104.0, 100.0, 210.0)));
+        assert!(!memory.is_nothing(&detection(150.0, 100.0, 200.0)), "another place");
+        let other = spot.clone().read_as(Reading::of("7C".parse().unwrap(), 0.5));
+        assert!(!memory.is_nothing(&other), "another value");
+        memory.forget_old(10.6);
+        assert!(!memory.is_nothing(&spot), "a card may have been laid there since");
+    }
+
+    #[test]
+    fn cards_take_turns_when_there_are_too_many_to_look_at() {
+        let mut memory = Memory::default();
+        let cards = [0.0, 300.0, 600.0].map(|x| detection(x, 100.0, 200.0));
+        memory.add(cards[0].clone(), 1.0, true);
+        memory.add(cards[1].clone(), 1.1, true);
+        let x = |chosen: Vec<Detection>| chosen.iter().map(|d| d.x).collect::<Vec<_>>();
+        assert_eq!(x(memory.choose(&cards, 2, 1.2)), [600.0, 0.0], "the new one, then the one seen longest ago");
+        memory.add(cards[2].clone(), 1.2, true);
+        memory.add(detection(4.0, 100.0, 204.0), 1.2, true);
+        assert_eq!(x(memory.choose(&cards, 1, 1.3)), [300.0]);
+        assert_eq!(memory.choose(&cards, 9, 1.3).len(), 3);
+        assert!(!memory.is_nothing(&cards[0]), "there was a card");
+    }
+
+    #[test]
+    fn a_card_that_cannot_be_read_is_looked_at_less_often_after_a_while() {
+        let mut memory = Memory::default();
+        let card = detection(100.0, 100.0, 200.0);
+        let (mut looks, mut time) = (vec![], 0.0);
+        while time < 6.0 {
+            memory.forget_old(time);
+            if !memory.choose(std::slice::from_ref(&card), 4, time).is_empty() {
+                memory.add(card.clone(), time, true);
+                looks.push(time);
+            }
+            time += 0.1;
+        }
+        let within = |from: f64, to: f64| looks.iter().filter(|t| (from..to).contains(*t)).count();
+        assert!(within(0.0, 1.0) >= 9, "at first in every frame: {looks:?}");
+        assert!((1..=3).contains(&within(4.0, 5.0)), "later now and then: {looks:?}");
+        let another = card.read_as(Reading::of("KD".parse().unwrap(), 0.5));
+        assert_eq!(memory.choose(&[another], 4, time).len(), 1, "a card laid on top is looked at at once");
     }
 }

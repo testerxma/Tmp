@@ -1,10 +1,10 @@
-"""Random card-table scenes with labels for the corner detector."""
+"""Random card tables, drawn: the pictures the networks are trained on."""
 import math
 
 import cv2
 import numpy as np
 
-from decks import CARD_H, CARD_W
+from decks import CARD_H, CARD_W, SUITS, paint, suit_mask
 
 STRIDE = 4
 
@@ -106,35 +106,107 @@ def _back(rng):
     return img
 
 
+class Table:
+    """A picture of a table on which cards are laid one after the other, all about `height` pixels tall."""
+
+    def __init__(self, rng, size, height):
+        self.rng, self.size, self.height = rng, size, height
+        self.img = background(rng, size)
+        self.owner = np.zeros((size, size), np.uint8)       # the card that is on top at each pixel, counted from 1
+        self.tilt = (rng.uniform(.6, 1), rng.uniform(-.8, .8), rng.uniform(-.8, .8))
+        self.placed = []                                    # homography and face of each card
+        self.even = rng.random() < .65                      # cards of the same white, with hardly an edge between them
+
+    def put(self, image, x, y, angle, face=None):
+        rng, size = self.rng, (self.size, self.size)
+        h = _pose(rng, x, y, self.height * rng.uniform(.97, 1.03), angle, self.tilt)
+        self.placed.append((h, face))
+        warped = cv2.warpPerspective(image, h, size, flags=cv2.INTER_AREA if self.height < 200 else cv2.INTER_LINEAR)
+        a = cv2.warpPerspective(ALPHA, h, size).astype(np.float32)[..., None] / 255
+        if rng.random() < (.35 if self.even else .5):       # contact shadow
+            d = float(rng.uniform(1, 5) * min(1, self.height / 150 + .2))
+            sh = cv2.GaussianBlur(np.roll(a[..., 0], (int(d), int(d)), (0, 1)), (0, 0), d) * (rng.uniform(.02, .2) if self.even else rng.uniform(.1, .5))
+            self.img = self.img * (1 - sh[..., None])
+        self.img = self.img * (1 - a) + warped * a * (rng.uniform(.97, 1) if self.even else rng.uniform(.85, 1))
+        self.img = self.img * (1 - 4 * a * (1 - a) * rng.uniform(0, .5))        # the edge of the paper
+        self.owner[a[..., 0] > .5] = len(self.placed)
+
+    def chip(self, x, y):
+        """A casino chip. They have numbers and small suit signs on them, which are not cards."""
+        rng, r = self.rng, max(4, int(self.height * self.rng.uniform(.16, .24)))
+        img = np.zeros((2 * r + 1, 2 * r + 1, 3), np.uint8)
+        main, light = (tuple(float(v) for v in c) for c in (rng.uniform(0, 255, 3), rng.uniform(190, 255, 3)))
+        cv2.circle(img, (r, r), r, main, -1, cv2.LINE_AA)
+        n, turn, sign = int(rng.integers(5, 9)), rng.uniform(0, 6), suit_mask(str(rng.choice(SUITS)), max(3, r // 4), max(3, r // 4))
+        for i in range(n):
+            a = turn + i * 2 * math.pi / n
+            edge = cv2.ellipse2Poly((r, r), (r, r), 0, int(math.degrees(a)), int(math.degrees(a) + 130 / n), 5)
+            cv2.fillConvexPoly(img, np.vstack([edge, [[int(r + .75 * (x - r)), int(r + .75 * (y - r))] for x, y in edge[::-1]]]), light, cv2.LINE_AA)
+        cv2.circle(img, (r, r), int(r * .72), light if rng.random() < .4 else main, -1, cv2.LINE_AA)
+        if rng.random() < .6:       # signs around the middle
+            for i in range(n):
+                a = turn + (i + .5) * 2 * math.pi / n
+                paint(img, sign, r + .85 * r * math.cos(a), r + .85 * r * math.sin(a), light if rng.random() < .8 else (0, 0, 0))
+        text, c = str(rng.choice(["1", "5", "10", "25", "100", "500"])), tuple(float(v) for v in rng.uniform(0, 255, 3))
+        cv2.putText(img, text, (int(r - r * .22 * len(text)), int(r * 1.25)), int(rng.integers(0, 5)), r / 40, c, max(1, r // 14), cv2.LINE_AA)
+        img = cv2.warpAffine(img, cv2.getRotationMatrix2D((r, r), float(rng.uniform(0, 360)), 1), (2 * r + 1, 2 * r + 1))
+        mask = np.zeros((2 * r + 1, 2 * r + 1), np.uint8)
+        cv2.circle(mask, (r, r), r, 255, -1, cv2.LINE_AA)
+        for i in range(int(rng.integers(1, 4))):    # a pile
+            cx, cy = int(x + i * r * .06), int(y - i * r * .1)
+            x0, y0, x1, y1 = max(cx - r, 0), max(cy - r, 0), min(cx + r + 1, self.size), min(cy + r + 1, self.size)
+            if x1 <= x0 or y1 <= y0:
+                return
+            cut = slice(y0 - cy + r, y1 - cy + r), slice(x0 - cx + r, x1 - cx + r)
+            a = mask[cut][..., None].astype(np.float32) / 255
+            self.img[y0:y1, x0:x1] = self.img[y0:y1, x0:x1] * (1 - a) + img[cut] * a
+            self.owner[y0:y1, x0:x1][mask[cut] > 127] = 255
+
+    def clutter(self, n):
+        """Chips and fingers."""
+        rng, size = self.rng, self.size
+        for _ in range(n):
+            if rng.random() < .45:
+                self.chip(*rng.uniform(0, size, 2))
+                continue
+            c = tuple(float(v) for v in ((rng.uniform(90, 170), rng.uniform(120, 190), rng.uniform(170, 245))
+                                         if rng.random() < .5 else rng.uniform(0, 255, 3)))
+            p = tuple(int(v) for v in rng.integers(0, size, 2))
+            layer = np.zeros((size, size), np.uint8)
+            r = self.height * rng.uniform(.06, .18)
+            axes = (int(r * rng.uniform(1, 4)), int(r)) if rng.random() < .6 else (int(r * 1.3),) * 2
+            cv2.ellipse(layer, p, axes, float(rng.uniform(0, 360)), 0, 360, 255, -1, cv2.LINE_AA)
+            a = layer[..., None].astype(np.float32) / 255
+            self.img = self.img * (1 - a) + np.array(c, np.float32) * (1 + .1 * _noise(rng, size, size, 20)[..., None]) * a
+            self.owner[layer > 127] = 255
+
+    def index(self, card, box, right=False, bottom=False):
+        """Where an index of the card with this number is in the picture, and how much of it can be seen.
+        `box` is that of the top left index: centre and half extents in card pixels."""
+        h, (ix, iy, hw, hh) = self.placed[card - 1][0], box
+
+        def at(x, y):
+            return _apply(h, CARD_W - x if right else x, CARD_H - y if bottom else y)
+        poly = np.array([at(ix + sx * hw, iy + sy * hh) for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))], np.float32)
+        m = np.zeros((self.size, self.size), np.uint8)
+        cv2.fillConvexPoly(m, poly.round().astype(np.int32), 1)
+        seen = float(((self.owner == card) & (m > 0)).sum()) / max(cv2.contourArea(poly), 1)
+        return *at(ix, iy), min(seen, 1.0)
+
+
 def scene(rng, decks, size=320):
     """Returns uint8 BGR image and labels [(x, y, dx, dy, rank, suit, visible)]."""
-    img = background(rng, size)
-    owner = np.zeros((size, size), np.uint8)
     deck = decks[int(rng.integers(len(decks)))]
-    height = math.exp(rng.uniform(math.log(80), math.log(520)))
+    height = math.exp(rng.uniform(math.log(50), math.log(520)))
     if rng.random() < .3:       # as the closer look shows them
         height = rng.uniform(270, 420)
-    tilt = (rng.uniform(.6, 1), rng.uniform(-.8, .8), rng.uniform(-.8, .8))
-    table = rng.uniform(0, 2 * math.pi)
-    placed = []
-
-    def put(face_img, h, face=None):
-        ident = len(placed) + 1
-        warped = cv2.warpPerspective(face_img, h, (size, size), flags=cv2.INTER_AREA if height < 200 else cv2.INTER_LINEAR)
-        a = cv2.warpPerspective(ALPHA, h, (size, size)).astype(np.float32)[..., None] / 255
-        if rng.random() < .5:       # contact shadow
-            d = float(rng.uniform(1, 5))
-            sh = cv2.GaussianBlur(np.roll(a[..., 0], (int(d), int(d)), (0, 1)), (0, 0), d) * rng.uniform(.1, .5)
-            img[:] = img * (1 - sh[..., None])
-        img[:] = img * (1 - a) + warped * a * rng.uniform(.85, 1)
-        owner[a[..., 0] > .5] = ident
-        placed.append((h, face))
-
+    table = Table(rng, size, height)
+    seats = rng.uniform(0, 2 * math.pi)
     n = int(rng.choice([0, 2, 3, 4, 5, 6, 8], p=[.04, .1, .16, .2, .2, .15, .15]))
-    while len(placed) < n:
-        k = int(min(n - len(placed), rng.integers(1, 5)))
+    while len(table.placed) < n:
+        k = int(min(n - len(table.placed), rng.integers(1, 5)))
         cx, cy = rng.uniform(0, size, 2)
-        angle = table + rng.choice([0, math.pi / 2, math.pi, -math.pi / 2]) + rng.normal(0, .15)
+        angle = seats + rng.choice([0, math.pi / 2, math.pi, -math.pi / 2]) + rng.normal(0, .15)
         if rng.random() < .3:
             angle = rng.uniform(0, 2 * math.pi)
         # A hand: each card shifted so the previous index usually stays visible.
@@ -143,47 +215,40 @@ def scene(rng, decks, size=320):
         for i in range(k):
             a = angle + fan * i + rng.normal(0, .03)
             d = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]]) @ step * i
-            h = _pose(rng, cx + d[0], cy + d[1], height * rng.uniform(.97, 1.03), a, tilt)
             if rng.random() < .06:
-                put(_back(rng), h)
+                table.put(_back(rng), cx + d[0], cy + d[1], a)
             else:
                 f = deck[int(rng.integers(52))]
-                put(f.image, h, f)
-
-    for _ in range(int(rng.choice([0, 1, 2], p=[.6, .25, .15]))):   # chips and fingers
-        c = tuple(float(v) for v in ((rng.uniform(90, 170), rng.uniform(120, 190), rng.uniform(170, 245))
-                                     if rng.random() < .5 else rng.uniform(0, 255, 3)))
-        p = tuple(int(v) for v in rng.integers(0, size, 2))
-        layer = np.zeros((size, size), np.uint8)
-        r = height * rng.uniform(.06, .18)
-        axes = (int(r * rng.uniform(1, 4)), int(r)) if rng.random() < .6 else (int(r * 1.3),) * 2
-        cv2.ellipse(layer, p, axes, float(rng.uniform(0, 360)), 0, 360, 255, -1, cv2.LINE_AA)
-        a = layer[..., None].astype(np.float32) / 255
-        img = img * (1 - a) + np.array(c, np.float32) * (1 + .1 * _noise(rng, size, size, 20)[..., None]) * a
-        owner[layer > 127] = 255
+                table.put(f.image, cx + d[0], cy + d[1], a, f)
+    table.clutter(int(rng.choice([0, 1, 2, 4], p=[.45, .25, .2, .1])))
 
     labels = []
-    for ident, (h, face) in enumerate(placed, 1):
+    for card, (h, face) in enumerate(table.placed, 1):
         if face is None:
             continue
-        ix, iy, hw, hh = face.index
         cx, cy = _apply(h, CARD_W / 2, CARD_H / 2)
-        for mx, my in ((0, 0), (1, 1), (1, 0), (0, 1)) if face.four_corners else ((0, 0), (1, 1)):
-            def f(x, y):
-                return CARD_W - x if mx else x, CARD_H - y if my else y
-            x, y = _apply(h, *f(ix, iy))
-            poly = np.array([_apply(h, *f(ix + sx * hw, iy + sy * hh)) for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
-            if x < -40 or y < -40 or x > size + 40 or y > size + 40:
-                continue
-            area = max(cv2.contourArea(poly.astype(np.float32)), 1)
-            m = np.zeros((size, size), np.uint8)
-            cv2.fillConvexPoly(m, poly.round().astype(np.int32), 1)
-            vis = float(((owner == ident) & (m > 0)).sum()) / area
-            labels.append((x, y, cx - x, cy - y, face.rank, face.suit, min(vis, 1.0)))
-    return _degrade(rng, img, height), labels
+        for corner in ((0, 0), (1, 1), (1, 0), (0, 1)) if face.four_corners else ((0, 0), (1, 1)):
+            x, y, seen = table.index(card, face.index, *corner)
+            if -40 <= min(x, y) and max(x, y) <= size + 40:
+                labels.append((x, y, cx - x, cy - y, face.rank, face.suit, seen))
+    return degrade(rng, table.img, height), labels
 
 
-def _degrade(rng, img, height):
+def _electronics(rng, img):
+    """What cameras do to edges and video does to colours: thin red lines come out grey, or even black."""
+    light, red, blue = cv2.split(cv2.cvtColor(np.clip(img, 0, 255).astype(np.float32), cv2.COLOR_BGR2YCrCb))
+    if rng.random() < .5:       # sharpened
+        light = light + (light - cv2.GaussianBlur(light, (0, 0), rng.uniform(.6, 1.6))) * rng.uniform(.3, 2.2)
+    if rng.random() < .75:      # fewer pixels for the colour than for the light
+        k = rng.choice([2, 3, 4], p=[.7, .2, .1])
+        h, w = light.shape
+        red, blue = (cv2.resize(cv2.resize(c, (max(1, w // k), max(1, h // k)), interpolation=cv2.INTER_AREA), (w, h)) for c in (red, blue))
+    return cv2.cvtColor(cv2.merge([light, red, blue]), cv2.COLOR_YCrCb2BGR)
+
+
+def degrade(rng, img, height, least=70):
+    """What light, lens, sensor and compression do to a picture. The cards in it may really have been smaller,
+    but not shorter than `least` pixels."""
     size = img.shape[0]
     yy, xx = np.mgrid[0:size, 0:size].astype(np.float32) / size
     ang = rng.uniform(0, 2 * math.pi)
@@ -191,8 +256,8 @@ def _degrade(rng, img, height):
     if rng.random() < .25:      # glare
         g = np.exp(-(((xx - rng.random()) ** 2 + (yy - rng.random()) ** 2) / rng.uniform(.005, .06)))
         img = img + g[..., None] * rng.uniform(20, 130)
-    img = img * rng.uniform(.86, 1.14, 3).astype(np.float32)
-    img = 255 * np.clip(img * rng.uniform(.45, 1.2) / 255, 0, 1) ** rng.uniform(.7, 1.5)
+    img = img * rng.uniform(.78, 1.15, 3).astype(np.float32)
+    img = 255 * np.clip(img * rng.uniform(.38, 1.22) / 255, 0, 1) ** rng.uniform(.7, 1.5)
     img = 127 + (img - 127) * rng.uniform(.65, 1.1) + rng.uniform(-15, 15)
     k = height / 200
     if rng.random() < .55:
@@ -203,10 +268,12 @@ def _degrade(rng, img, height):
         ker[n // 2] = 1 / n
         ker = cv2.warpAffine(ker, cv2.getRotationMatrix2D((n / 2 - .5, n / 2 - .5), float(rng.uniform(0, 180)), 1), (n, n))
         img = cv2.filter2D(img, -1, ker / max(ker.sum(), 1e-3))
-    if rng.random() < .3:       # low-resolution source scaled up
-        f = rng.uniform(.5, .9)
-        img = cv2.resize(cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_AREA), (size, size))
-    img = np.clip(img + rng.standard_normal(img.shape).astype(np.float32) * rng.uniform(0, 9), 0, 255).astype(np.uint8)
+    f = 1.0
+    if rng.random() < .5:       # a small card, enlarged at the end as the closer look does
+        f = math.exp(rng.uniform(math.log(min(.9, max(.2, least / height))), math.log(.95)))
+        img = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+    img = img + rng.standard_normal(img.shape).astype(np.float32) * rng.uniform(0, 9)
+    img = np.clip(_electronics(rng, img), 0, 255).astype(np.uint8)
     if rng.random() < .6:
         img = cv2.imdecode(cv2.imencode(".jpg", img, [1, int(rng.integers(30, 95))])[1], 1)
-    return img
+    return img if f == 1 else cv2.resize(img, (size, size), interpolation=cv2.INTER_LINEAR)

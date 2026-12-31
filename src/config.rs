@@ -11,8 +11,11 @@ use crate::tracker::TrackerConfig;
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Width in pixels at which pictures are analysed. Cards should come out 100 to 300 pixels tall.
+    /// Wider pictures are made this many pixels wide. Cards should come out at least 100 pixels tall.
     pub width: u32,
+    /// About how wide the pictures are in which cards are looked for. They are read in the full ones.
+    /// Cards have to be at least 45 pixels tall in there.
+    pub search_width: u32,
     /// Frames analysed per second.
     pub fps: f32,
     /// How clearly a card corner must be there, from 0 to 1. How sure its value must be is `tracker.sure`.
@@ -47,7 +50,8 @@ impl Zone {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            width: 1280,
+            width: 1920,
+            search_width: 960,
             fps: 10.0,
             min_confidence: 0.4,
             region: [0.0, 0.0, 1.0, 1.0],
@@ -65,7 +69,9 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Self> {
         let c: Self = toml::from_str(text)?;
-        ensure!((64..=7680).contains(&c.width), "width must be between 64 and 7680");
+        for (name, width) in [("width", c.width), ("search_width", c.search_width)] {
+            ensure!((64..=7680).contains(&width), "{name} must be between 64 and 7680");
+        }
         ensure!(c.fps > 0.0 && c.fps <= 120.0, "fps must be above 0 and at most 120");
         ensure!((0.0..=1.0).contains(&c.min_confidence), "min_confidence must be between 0 and 1");
         let [x, y, w, h] = c.region;
@@ -135,6 +141,7 @@ mod tests {
     fn settings_that_cannot_work_are_errors() {
         for bad in [
             "width = 0",
+            "search_width = 0",
             "fps = 0.0",
             "min_confidence = 1.5",
             "region = [0.5, 0.0, 0.6, 1.0]",

@@ -1,0 +1,43 @@
+# Real photos with several cards, from Wikimedia Commons (free licences, see each photo's page there):
+#   photo | cards with a corner in full view | cards that may be read or not, because the corner is partly hidden
+# Labelled by eye. The first group was used to improve the program. The second one was read for the first time when
+# that was done; the faults that showed there have been fixed since.
+Blackjack game 1.JPG | AD QH 4D 2D 6C JC 2D 8D 8H |
+Double down.JPG | 6D 5S 8C |
+During the play.jpg | 4D 10C AH 8H 4C 3S 8S KH | 9D 7C 9H 7H 8D 10D 9S 5C 3H 6C 9C 7D 5D JD KD JH
+Kasion kortspil.jpg | 10D 5S 2S QH |
+Patience cards.jpg | 2H 3S 4C 5D |
+2 playing cards.jpg | 2D 2C 2H 2S |
+3 playing cards.jpg | 3D 3C 3H 3S |
+4 playing cards.jpg | 4D 4C 4H 4S |
+5 playing cards.jpg | 5D 5C 5H 5S |
+7 playing cards.jpg | 7D 7C 7H 7S |
+Schmetterlingspatience.jpg | ALL |
+
+Jack playing cards.jpg | JD JC JH JS |
+A blackjack hand at the casino.jpg | | AD KD
+A Game of Rummy.JPG | KC JS 8S 7D 6D 5D JD 10D 9D 6C 5C 4C 6H 5H 4H 4S 8C 3S 8H QD AS 3D | KH KD 10S 9S 2H 3H 7H AC AH AD 2D
+Straight (Poker Hand) (14906650705).jpg | 9H 8S 7D 6C 5H |
+9 playing cards.jpg | 9D 9C 9H 9S |
+Set of playing cards 52.JPG | ALL |
+Texas Hold 'em Hole Cards.jpg | | KC 4C
+Winning Blackjack hand (5857826966).jpg | AD KD |
+4coloraces1.jpg | AS AH AD AC |
+Bicycle cards.jpg | 8H QD AS |
+BlackJack6.jpg | AC 10D |
+Blackjack.jpg | AH JC |
+Blackjack close-up.jpg | 10S 7C 4S QH QH | KH KD
+Cards -Deck Playing.jpg | |
+Solo cards.jpg | |
+Flush Poker Hand - Hearts (14883670516).jpg | AH 4H 7H 8H QH |
+Full House Poker Hand - Aces and Jacks (14906302292).jpg | AC AD AS JH JS |
+Royal Flush (49553589936).jpg | 10H JH QH KH AH |
+Royal Flush w.jpg | 10H JH QH KH AH |
+Royal straight flush.jpg | AH KH QH JH 10H |
+Trzy.jokery.cztery.asy.jpg | AS AH AD AC |
+Two Pair - Aces and Twos - Poker Hand (15094740846).jpg | AC AS 2H 2S 9D |
+Texas Hold 'em Turn.jpg | | KS AC 4C
+6 playing cards.jpg | 6D 6C 6H 6S |
+8 playing cards.jpg | 8D 8C 8H 8S |
+Ace playing cards.jpg | AD AC AH AS |
+Klondike lost game.jpg | AD 2H 4C KH 10D AC QS 7H AS JC 6H 5S 2S 4S 5H 10H JS 8D 7S 6D 8H QC 9D 8C 5D 3S 2C 6S | KS 2D JD 10S 4H 9C 3H 7D 7C QD 10C 5C 9S 8S 3D KC 4D QH KD 6C 3C 9H JH

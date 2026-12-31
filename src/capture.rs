@@ -42,7 +42,7 @@ pub enum Source {
 
 #[derive(Clone, Debug)]
 pub struct CaptureOptions {
-    /// Frames are scaled to this width.
+    /// Wider frames are made this wide.
     pub width: u32,
     /// Frames per second to read.
     pub fps: f32,
@@ -97,7 +97,7 @@ fn ffmpeg_args(source: &Source, options: &CaptureOptions, os: Os) -> Vec<String>
         }
         Source::File(path) => add(&["-i", &path.to_string_lossy()]),
     }
-    let filter = format!("fps={},scale={}:-2", options.fps, options.width);
+    let filter = format!("fps={},scale='min(iw,{})':-2", options.fps, options.width);
     add(&["-vf", &filter, "-an", "-f", "image2pipe", "-c:v", "ppm", "-"]);
     args
 }
@@ -391,6 +391,14 @@ mod tests {
         }
         assert_eq!(times.len(), 20, "{times:?}");
         assert!((times[19] - 1.9).abs() < 1e-3, "{times:?}");
+    }
+
+    #[test]
+    fn a_small_picture_is_not_enlarged() {
+        let video = Video::new("small", 1);
+        let wide = CaptureOptions { width: 1920, ..options() };
+        let frame = Capture::open(Source::File(video.0.clone()), wide).unwrap().next_frame().unwrap().unwrap();
+        assert_eq!((frame.width, frame.height), (640, 360));
     }
 
     #[test]
